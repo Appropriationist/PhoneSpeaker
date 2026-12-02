@@ -1,0 +1,239 @@
+# 手机音响 · PhoneSpeaker
+
+把手机变成电脑的音响。**局域网直连，无需云端，延迟 20–30ms。**
+
+> Turn your phone into a PC speaker over your local network. No cloud, no accounts, no telemetry. ~20-30 ms end-to-end latency.
+
+---
+
+## 特性
+
+| | |
+|---|---|
+| **超低延迟** | 实测 20–30ms（裸 PCM，不压缩） |
+| **零配置** | 电脑自动广播，手机自动发现，点一下就连 |
+| **息屏不断** | 原生 AudioTrack + 前台服务，锁屏照常播放 |
+| **开机自启** | 电脑端注册表 / 手机端 BOOT_COMPLETED |
+| **双向音量** | 电脑调音量，手机同步 |
+| **实时延迟显示** | 手机回传真实缓冲延迟，电脑主界面实时显示 |
+| **完全本地** | 音频数据永不离开局域网 |
+| **MIT 协议** | 随便用，随便改，随便卖 |
+
+---
+
+## 快速开始
+
+### 第 1 步：电脑端
+
+1. 下载 `PhoneSpeaker.exe`
+2. 双击运行（首次会弹防火墙授权，点「允许」）
+3. 托盘出现绿色喇叭图标 = 已就绪
+
+### 第 2 步：手机端
+
+1. 下载 `PhoneSpeaker.apk`
+2. 安装（会提示「未知来源」，允许即可）
+3. 打开 App
+
+### 第 3 步：连接
+
+打开手机 App 后，会自动搜索局域网里的电脑：
+
+```
+可连接的电脑
+  DESKTOP-286Q1GL (192.168.5.5:8765)   ← 点这里
+```
+
+点一下就开始播放。
+
+**如果搜不到**，点「找不到？手动输入地址」，填入电脑主界面显示的 IP。
+
+---
+
+## 首次使用常见问题
+
+### 手机搜不到电脑？
+
+按顺序检查：
+
+1. **手机和电脑是否连同一个 WiFi？**
+   手机设置 → WLAN，看连的是哪个网络名。
+   电脑上 `ipconfig` 看 IP 是不是 `192.168.x.x`，网段要一致。
+
+2. **路由器开了 AP 隔离？**
+   部分路由器的「访客网络」会隔离设备。换成主 WiFi 试试。
+
+3. **Windows 防火墙拦了？**
+   第一次运行 exe 时会弹窗，必须点「允许访问」。
+   如果点过「取消」，去「Windows Defender 防火墙 → 允许应用通过防火墙」里手动勾选。
+
+4. **手机装了代理？**
+   如果手机 WiFi 设置了代理，会拦截局域网访问。
+   设置 → WLAN → 长按当前网络 → 修改网络 → 代理 → 无。
+
+### 连上了但没声音？
+
+1. 检查电脑音量不是 0
+2. 检查手机媒体音量不是 0
+3. 电脑主界面点「遇到问题？」→ 复制诊断信息 → 发给 AI
+
+### 声音卡顿 / 电音？
+
+1. 离路由器近一点（5GHz 比 2.4GHz 稳）
+2. 关闭手机上其他占网速的 App
+3. 用 USB 网络共享（手机 USB 连电脑 → 开启网络共享）
+
+### 息屏后断了？
+
+1. 手机设置 → 应用 → 手机音响 → 电池 → **不受限制**
+2. 手机会员管理里把「手机音响」加入白名单
+
+---
+
+## 用 AI 排查（推荐）
+
+这个软件内置了诊断功能。遇到任何问题：
+
+```
+电脑主界面 → 点「遇到问题？」→ 点「复制这段文字」
+→ 粘贴到豆包 / 微信 / ChatGPT / 任何 AI
+```
+
+生成的文本长这样：
+
+```
+我在用「手机音响」这个软件，把电脑声音传到手机播放，现在不能用了。
+
+【自动诊断信息】
+- 电脑系统：Microsoft Windows NT 10.0.26100.0
+- 软件版本：1.0.0
+- 电脑 IP：192.168.5.5
+- 监听端口：8765
+- 服务状态：运行中，正在抓取音频
+- 已抓取音频：892 MB
+- 手机连接数：0 台（关键：现在是 0，说明手机没连上）
+- 音频缓冲：中位 20 ms，p95 32 ms
+
+【请帮我判断】
+以上信息里，最可能是什么原因导致手机听不到声音？我应该按什么顺序排查？
+```
+
+AI 拿到这些真实数据，能给出比猜准得多的答案。
+
+---
+
+## 技术原理
+
+```
+电脑端                                       手机端
+┌──────────────────┐                  ┌──────────────────┐
+│ WASAPI Loopback  │                  │ WebSocket 接收     │
+│ 抓系统音频        │                  │        ↓          │
+│       ↓          │   WebSocket      │ 环形缓冲 (60ms)    │
+│ 转 48k/16bit     │ ───────────────► │        ↓          │
+│       ↓          │   裸 PCM 188KB/s │ AudioTrack 播放    │
+│ 环形缓冲 (60ms)   │                  │ (LOW_LATENCY)    │
+│       ↓          │                  │        ↓          │
+│ 10ms 分片发送     │                  │ 扬声器 / 耳机      │
+└──────────────────┘                  └──────────────────┘
+        ↓                                      ↓
+   UDP 广播 (47800) ──自动发现──►        收到 → 显示列表
+```
+
+**为什么延迟这么低：**
+- 跳过内核驱动（对比 Scream 要装虚拟声卡）
+- 裸 PCM 不压缩（对比 Opus 要编码/解码）
+- 三层缓冲全部压到 60ms 以内
+- 手机端 AudioTrack 用 `PERFORMANCE_MODE_LOW_LATENCY`
+
+**为什么不电音：**
+- 音频写入线程 `THREAD_PRIORITY_URGENT_AUDIO`
+- 严格按 4 字节帧对齐（16bit 立体声）
+- 空缓时写静音保持 FIFO 不断流
+
+---
+
+## 与同类产品对比
+
+| | PhoneSpeaker | AudioRelay | Wireless_Bark |
+|---|---|---|---|
+| 延迟 | **20–30ms** | ~50ms | 25–40ms (USB) |
+| 压缩 | 无（无损） | Opus 有损 | 无 |
+| 自动发现 | ✅ UDP 广播 | ✅ | ✅ |
+| 免费 | ✅ 完全免费 | 部分功能收费 | ✅ |
+| 开源 | ✅ MIT | ❌ | ❌ |
+| 息屏播放 | ✅ | ✅ | ✅ |
+| 手机当麦克风 | ❌ | ✅ | ❌ |
+| 多设备同时播放 | ⚠️ 支持但未优化 | 付费版 | ❌ |
+
+---
+
+## 已知限制
+
+- **仅支持 Android**（iOS 需要完全不同的音频架构）
+- **必须同一局域网**（不支持跨互联网）
+- **电脑端仅 Windows**（WASAPI loopback 是 Windows 特有）
+- **手机接电话时会暂停播放**（Android 音频焦点机制）
+- **多设备同时播放未优化**（会有各自独立的延迟）
+
+---
+
+## 开发
+
+### 环境要求
+
+- Windows 10/11
+- .NET 8 SDK（PC 端）
+- JDK 17+ / Android SDK / NDK（手机端）
+
+### 编译电脑端
+
+```bash
+cd pc
+dotnet build PhoneSpeaker.csproj -c Release
+dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o dist
+```
+
+### 编译手机端
+
+```bash
+cd android
+./gradlew assembleRelease
+# 输出：app/build/outputs/apk/release/app-release.apk
+```
+
+### 签名
+
+需要自己的 keystore：
+
+```bash
+keytool -genkeypair -v -keystore release.keystore -alias phonespeaker \
+  -keyalg RSA -keysize 2048 -validity 10000
+```
+
+在 `app/build.gradle.kts` 的 `signingConfigs` 里填入密钥信息。
+
+---
+
+## 贡献
+
+欢迎提 Issue 和 PR。
+
+特别需要的帮助：
+- 不同手机型号的兼容性测试
+- iPhone 支持（需要 Objective-C 音频栈）
+- macOS 支持（需要 CoreAudio loopback）
+
+---
+
+## 协议
+
+[MIT](LICENSE) — 随便用，随便改，随便卖。
+
+---
+
+## 致谢
+
+- [NAudio](https://github.com/naudio/NAudio) — Windows 音频
+- [OkHttp](https://square.github.io/okhttp/) — WebSocket 客户端
+- 参考了 [Scream](https://github.com/duncanthrax/scream) 的 PCM 网络传输思路（但没用它，因为它需要内核驱动）

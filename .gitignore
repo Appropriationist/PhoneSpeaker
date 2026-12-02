@@ -1,0 +1,31 @@
+# 依赖和构建产物
+bin/
+obj/
+dist/
+*.user
+*.suo
+.vs/
+[Bb]in/
+[Oo]bj/
+
+# Android
+app/build/
+.gradle/
+local.properties
+*.apk.bak
+*.aab
+
+# 签名密钥（绝对不要提交）
+*.keystore
+*.jks
+keystore.properties
+
+# 临时文件
+*.log
+*.tmp
+*-qr.png
+node_modules/
+
+# 调试截图
+*.png
+!docs/*.png

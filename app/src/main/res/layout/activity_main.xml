@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#0B0D12"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="🔊 手机音响"
+        android:textSize="28sp"
+        android:textStyle="bold"
+        android:textColor="#E8EDF7"
+        android:layout_marginTop="28dp"
+        android:layout_gravity="center_horizontal" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="把手机变成电脑的音响"
+        android:textSize="13sp"
+        android:textColor="#7D8798"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="28dp"
+        android:layout_gravity="center_horizontal" />
+
+    <!-- 大按钮：连接/停止 -->
+    <Button
+        android:id="@+id/btnToggle"
+        android:layout_width="match_parent"
+        android:layout_height="72dp"
+        android:text="开始"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:textColor="#0B0D12"
+        android:backgroundTint="#38E0A8"
+        android:layout_marginBottom="20dp" />
+
+    <!-- 状态条 -->
+    <TextView
+        android:id="@+id/tvStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="未连接"
+        android:textSize="13sp"
+        android:textColor="#7D8798"
+        android:gravity="center"
+        android:layout_marginBottom="20dp" />
+
+    <!-- 发现的电脑列表 -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="可连接的电脑"
+        android:textSize="12sp"
+        android:textColor="#5A6478"
+        android:layout_marginBottom="8dp" />
+
+    <ListView
+        android:id="@+id/listPc"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="#141821"
+        android:divider="#232A38"
+        android:dividerHeight="1dp" />
+
+    <TextView
+        android:id="@+id/tvEmpty"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:text="正在搜索局域网内的电脑…\n\n① 确保手机和电脑连同一个 WiFi\n② 确保电脑上已打开「手机音响」"
+        android:textSize="13sp"
+        android:textColor="#5A6478"
+        android:gravity="center"
+        android:lineSpacingExtra="6dp"
+        android:visibility="gone" />
+
+    <!-- 手动输入（折叠） -->
+    <TextView
+        android:id="@+id/tvManual"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="找不到？手动输入地址"
+        android:textSize="12sp"
+        android:textColor="#38E0A8"
+        android:padding="10dp"
+        android:layout_gravity="center_horizontal"
+        android:layout_marginTop="8dp" />
+
+    <LinearLayout
+        android:id="@+id/panelManual"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <EditText
+            android:id="@+id/etUrl"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:hint="ws://192.168.5.5:8765/ws"
+            android:textSize="13sp"
+            android:textColor="#38E0A8"
+            android:textColorHint="#4A5468"
+            android:background="#141821"
+            android:padding="12dp"
+            android:inputType="textUri"
+            android:singleLine="true" />
+    </LinearLayout>
+
+</LinearLayout>

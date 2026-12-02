@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>手机音响</title>
+<style>
+  :root{
+    --bg:#0b0d12; --card:#141821; --line:#232a38; --txt:#e8edf7; --dim:#7d8798;
+    --accent:#38e0a8; --warn:#ffb648; --bad:#ff6b6b;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;min-height:100%}
+  body{
+    background:radial-gradient(120% 80% at 50% 0%,#16202e 0%,var(--bg) 60%);
+    color:var(--txt);font:15px/1.5 -apple-system,"Segoe UI",system-ui,sans-serif;
+    display:flex;flex-direction:column;align-items:center;
+    padding:22px 16px calc(22px + env(safe-area-inset-bottom));gap:16px;
+  }
+  h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.02em}
+  .sub{color:var(--dim);font-size:12px;text-align:center;margin-top:-10px;
+       word-break:break-all;max-width:420px}
+  #btn{
+    width:min(64vw,220px);height:min(64vw,220px);border-radius:50%;border:0;
+    background:radial-gradient(circle at 50% 35%,#1f2c3d,#111722);
+    color:var(--txt);font-size:16px;font-weight:600;cursor:pointer;
+    box-shadow:0 0 0 1px var(--line),0 18px 50px -18px #000 inset,0 12px 40px -12px #000;
+    transition:transform .12s, background .25s;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;
+    flex:none;
+  }
+  #btn:active{transform:scale(.97)}
+  #btn.on{background:radial-gradient(circle at 50% 35%,#123b31,#0c1a17);
+          box-shadow:0 0 0 1px #2c6a58,0 0 60px -10px rgba(56,224,168,.45),0 12px 40px -12px #000}
+  #btn small{font-size:11px;font-weight:400;color:var(--dim)}
+  #btn.on small{color:#63d9b4}
+  .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);
+        border-radius:16px;padding:13px 15px}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:12px;
+       font-size:13px;padding:4px 0}
+  .row span:first-child{color:var(--dim);flex:none}
+  .row b{font-weight:600;font-variant-numeric:tabular-nums;text-align:right;
+         overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #meter{height:56px;display:flex;align-items:flex-end;gap:2px;margin-top:8px}
+  #meter i{flex:1;background:linear-gradient(to top,#1c8f6b,var(--accent));border-radius:2px;
+           height:2px;transition:height .07s linear}
+  input[type=range]{width:100%;accent-color:var(--accent);margin:4px 0 2px}
+  .ok{color:var(--accent)} .warn{color:var(--warn)} .bad{color:var(--bad)}
+  #log{font-size:11px;color:var(--dim);max-height:84px;overflow:auto;width:100%;
+       max-width:440px;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;
+       word-break:break-all}
+</style>
+</head>
+<body>
+
+<h1>🔊 手机音响</h1>
+<div class="sub">__DEVICE__<br>__LABEL__</div>
+
+<button id="btn">开始收听<small>点一下开始</small></button>
+
+<div class="card">
+  <div class="row"><span>状态</span><b id="st">未连接</b></div>
+  <div class="row"><span>缓冲 / 延迟</span><b id="buf">—</b></div>
+  <div class="row"><span>播放器</span><b id="fmt">—</b></div>
+  <div class="row"><span>接收速率</span><b id="pkt">—</b></div>
+  <div class="row"><span>断流次数</span><b id="und">0</b></div>
+  <div class="row" style="font-size:11px"><span>诊断</span><b id="diag" style="color:#7d8798;font-weight:400">—</b></div>
+  <div id="meter"></div>
+</div>
+
+<div class="card">
+  <div class="row"><span>手机音量</span><b id="volv">110%</b></div>
+  <input id="vol" type="range" min="0" max="200" value="110" step="1">
+  <div class="row"><span>抖动缓冲目标</span><b id="jtv">20 ms</b></div>
+  <input id="jt" type="range" min="8" max="200" value="20" step="2">
+</div>
+
+<div id="log"></div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const btn = $('btn'), st = $('st'), bufEl = $('buf'), fmtEl = $('fmt'), pktEl = $('pkt');
+const diagEl = $('diag'), undEl = $('und'), volEl = $('vol'), volv = $('volv'), jtEl = $('jt'), jtv = $('jtv');
+const logEl = $('log'), meter = $('meter');
+
+for (let i = 0; i < 36; i++) meter.appendChild(document.createElement('i'));
+const bars = [...meter.children];
+
+let ctx = null, player = null, ws = null, gain = null;
+let wakeLock = null, running = false;
+let targetMs = 20;
+let recvPackets = 0, recvBytes = 0, rateBytes = 0, lastRateT = 0;
+let underruns = 0;
+let serverGain = 1;
+let keepAliveNode = null;   // 保活音源：让系统始终认为有音频在播
+
+log('page ready · secureContext=' + window.isSecureContext);
+
+function log(s) {
+  const t = new Date().toLocaleTimeString('zh-CN', {hour12: false});
+  logEl.textContent = `${t} ${s}\n` + logEl.textContent.split('\n').slice(0, 30).join('\n');
+}
+
+function applyGain() {
+  if (gain) gain.gain.value = (+volEl.value / 100) * serverGain;
+}
+
+volEl.oninput = () => {
+  volv.textContent = volEl.value + '%';
+  applyGain();
+};
+
+jtEl.oninput = () => {
+  targetMs = +jtEl.value;
+  jtv.textContent = targetMs + ' ms';
+  if (player) player.setTarget(targetMs);
+};
+
+async function keepAwake() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+      log('screen wake lock acquired');
+      return;
+    }
+  } catch (e) { log('wakeLock failed: ' + e.message); }
+
+  try {
+    let v = document.getElementById('keepalive');
+    if (!v) {
+      v = document.createElement('video');
+      v.id = 'keepalive';
+      v.muted = true; v.loop = true; v.playsInline = true;
+      v.setAttribute('playsinline', '');
+      v.src = '/silent.mp4';
+      v.style.cssText = 'position:fixed;width:1px;height:1px;opacity:.01;pointer-events:none;left:-9px;top:-9px';
+      document.body.appendChild(v);
+    }
+    await v.play();
+    log('keepalive video started');
+  } catch (e) { log('keepalive failed: ' + e.message); }
+}
+
+/**
+ * 关键：持续输出一个几乎无声的音源，让 Android 认为本页面一直在播放音频。
+ * 没有这个，停止播放电脑声音后系统会判定"无活跃音频"，几分钟后冻结 Chrome。
+ * 用 -70dBFS 的极低电平噪声循环，人耳听不到，但音频栈认为在跑。
+ */
+function startAudioKeepAlive(actx) {
+  try {
+    if (keepAliveNode) return;
+
+    const sr = actx.sampleRate;
+    const seconds = 2;
+    const buf = actx.createBuffer(2, sr * seconds, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      // 极低电平的确定性噪声（-70dB 左右），避免完全静音被某些实现优化掉
+      let seed = 12345 + ch;
+      for (let i = 0; i < d.length; i++) {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        d[i] = ((seed / 0x7fffffff) * 2 - 1) * 0.0003;
+      }
+    }
+
+    const src = actx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+
+    const g = actx.createGain();
+    g.gain.value = 1.0;
+
+    src.connect(g).connect(actx.destination);
+    src.start();
+    keepAliveNode = src;
+    log('audio keep-alive started (-70dB noise loop)');
+  } catch (e) {
+    log('keep-alive failed: ' + e.message);
+  }
+}
+
+class RingPlayer {
+  constructor(ctx, targetMs) {
+    this.ctx = ctx;
+    this.cap = ctx.sampleRate * 0.5;
+    this.L = new Float32Array(this.cap);
+    this.R = new Float32Array(this.cap);
+    this.w = 0; this.r = 0; this.n = 0;
+    this.targetMs = targetMs;
+    this.playing = false;
+    this.peak = 0;
+    this.minN = 1e9;
+    this.maxN = 0;
+    this.setup();
+  }
+
+  setTarget(ms) { this.targetMs = ms; }
+
+  push(interleaved, frames) {
+    if (this.n + frames > this.cap) {
+      const drop = this.n + frames - this.cap;
+      this.r = (this.r + drop) % this.cap;
+      this.n -= drop;
+      this.overruns = (this.overruns || 0) + 1;
+    }
+    let w = this.w;
+    for (let i = 0; i < frames; i++) {
+      this.L[w] = interleaved[i * 2];
+      this.R[w] = interleaved[i * 2 + 1];
+      w = (w + 1) % this.cap;
+    }
+    this.w = w;
+    this.n += frames;
+  }
+
+  pull(outL, outR, need) {
+    const sr = this.ctx.sampleRate;
+    const targetFrames = (this.targetMs / 1000) * sr;
+
+    if (this.n < this.minN) this.minN = this.n;
+    if (this.n > this.maxN) this.maxN = this.n;
+
+    if (this.n < need) {
+      outL.fill(0); outR.fill(0);
+      if (this.playing) { this.playing = false; underruns++; }
+      this.report();
+      return false;
+    }
+
+    if (!this.playing) {
+      // 起播门槛降到目标值的 60%，减少启动等待
+      if (this.n < targetFrames * 0.6) { outL.fill(0); outR.fill(0); this.report(); return false; }
+      this.playing = true;
+    }
+
+    // 阈值放宽到 4 倍目标，避免误判跳音
+    const maxFrames = targetFrames * 4 + sr * 0.05;
+    if (this.n > maxFrames) {
+      const drop = Math.floor(this.n - targetFrames);
+      this.r = (this.r + drop) % this.cap;
+      this.n -= drop;
+      this.overruns = (this.overruns || 0) + 1;
+    }
+
+    let r = this.r, peak = 0;
+    for (let i = 0; i < need; i++) {
+      const l = this.L[r], rr = this.R[r];
+      outL[i] = l; outR[i] = rr;
+      const a = Math.abs(l) > Math.abs(rr) ? Math.abs(l) : Math.abs(rr);
+      if (a > peak) peak = a;
+      r = (r + 1) % this.cap;
+    }
+    this.r = r;
+    this.n -= need;
+    this.peak = Math.max(peak, this.peak * 0.6);
+    this.report();
+    return true;
+  }
+
+  report() {
+    const now = this.ctx.currentTime * 1000;
+    if (now - (this.reported || 0) < 200) return;
+    this.reported = now;
+    const ms = (this.n / this.ctx.sampleRate) * 1000;
+    bufEl.textContent = `${ms.toFixed(0)} ms` + (ms > this.targetMs + 40 ? ' !' : ' ok');
+    bufEl.className = ms > this.targetMs + 80 ? 'bad'
+                    : ms > this.targetMs + 40 ? 'warn' : 'ok';
+    const nBars = Math.min(bars.length, Math.round(this.peak * bars.length * 1.7));
+    bars.forEach((b, i) => b.style.height = i < nBars ? (4 + (i / bars.length) * 50) + 'px' : '2px');
+    undEl.textContent = underruns;
+    undEl.className = underruns > 3 ? 'warn' : '';
+
+    // 诊断：显示缓冲区间和溢出
+    const minMs = (this.minN / this.ctx.sampleRate) * 1000;
+    const maxMs = (this.maxN / this.ctx.sampleRate) * 1000;
+    if (diagEl) {
+      diagEl.textContent = `范围 ${minMs.toFixed(0)}~${maxMs.toFixed(0)}ms · 溢出 ${this.overruns || 0} · 欠载 ${underruns}`;
+    }
+    this.minN = 1e9;
+    this.maxN = 0;
+  }
+
+  async setup() {
+    const self = this;
+    if (this.ctx.audioWorklet) {
+      try {
+        await this.ctx.audioWorklet.addModule('/worklet.js');
+        const node = new AudioWorkletNode(this.ctx, 'pcm-queue', {
+          numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2]
+        });
+        gain = this.ctx.createGain();
+        applyGain();
+        node.connect(gain).connect(this.ctx.destination);
+        this.node = node;
+        this.kind = 'worklet';
+        this.workletPort = node.port;
+        this.workletPort.postMessage({type: 'target', ms: this.targetMs});
+        this.workletPort.onmessage = e => {
+          const d = e.data;
+          if (d.type !== 'stats') return;
+          bufEl.textContent = `${d.ms.toFixed(0)} ms` + (d.ms > this.targetMs + 45 ? ' !' : ' ok');
+          bufEl.className = d.ms > this.targetMs + 100 ? 'bad'
+                          : d.ms > this.targetMs + 45 ? 'warn' : 'ok';
+          underruns = d.under;
+          undEl.textContent = underruns;
+          const nBars = Math.min(bars.length, Math.round(d.peak * bars.length * 1.7));
+          bars.forEach((b, i) => b.style.height = i < nBars ? (4 + (i / bars.length) * 50) + 'px' : '2px');
+        };
+        setInterval(() => {
+          if (!running) return;
+          this.workletPort.postMessage({type: 'query'});
+        }, 250);
+        log('player: AudioWorklet');
+        return;
+      } catch (e) {
+        log('AudioWorklet unavailable, fallback: ' + e.message);
+      }
+    }
+
+    const bufSize = 1024;
+    const node = this.ctx.createScriptProcessor(bufSize, 0, 2);
+    node.onaudioprocess = ev => {
+      self.pull(ev.outputBuffer.getChannelData(0),
+                ev.outputBuffer.getChannelData(1),
+                ev.outputBuffer.length);
+    };
+    gain = this.ctx.createGain();
+    applyGain();
+    node.connect(gain).connect(this.ctx.destination);
+    this.node = node;
+    this.kind = 'script';
+    log(`player: ScriptProcessor (${bufSize} samples)`);
+  }
+
+  feed(f32) {
+    if (this.kind === 'worklet') this.workletPort.postMessage({type: 'pcm', buf: f32}, [f32.buffer]);
+    else this.push(f32, f32.length >> 1);
+  }
+}
+
+async function start() {
+  if (running) { stop(); return; }
+  running = true;
+  btn.classList.add('on');
+  btn.firstChild.textContent = '正在启动…';
+
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({latencyHint: 'interactive'});
+    if (ctx.state === 'suspended') await ctx.resume();
+    log(`AudioContext: ${ctx.sampleRate}Hz, state=${ctx.state}`);
+
+    player = new RingPlayer(ctx, targetMs);
+    await new Promise(r => setTimeout(r, 60));
+    fmtEl.textContent = player.kind === 'worklet' ? 'AudioWorklet' : 'ScriptProcessor';
+
+    startAudioKeepAlive(ctx);
+    await keepAwake();
+    connect();
+
+    btn.firstChild.textContent = '停止';
+    btn.querySelector('small').textContent = '点一下断开';
+  } catch (e) {
+    log('start failed: ' + e.message);
+    stop();
+  }
+}
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => { st.textContent = '已连接'; st.className = 'ok'; log('WS connected'); };
+  ws.onclose = () => {
+    st.textContent = '断开'; st.className = 'bad';
+    if (running) { log('WS closed, reconnecting in 800ms'); setTimeout(() => { if (running) connect(); }, 800); }
+  };
+  ws.onerror = () => { st.textContent = '错误'; st.className = 'bad'; };
+
+  ws.onmessage = ev => {
+    if (typeof ev.data === 'string') {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.type === 'gain') {
+          serverGain = m.value;
+          applyGain();
+          log('PC volume: ' + Math.round(m.value * 100) + '%');
+          return;
+        }
+      } catch (e) {}
+      log('server: ' + ev.data);
+      return;
+    }
+    const ab = ev.data;
+    const n = ab.byteLength >> 1;
+    const i16 = new Int16Array(ab);
+    const f32 = new Float32Array(n);
+    for (let i = 0; i < n; i++) f32[i] = i16[i] / 32768;
+    recvPackets++; recvBytes += ab.byteLength;
+    player.feed(f32);
+  };
+}
+
+function stop() {
+  running = false;
+  btn.classList.remove('on');
+  btn.firstChild.textContent = '开始收听';
+  btn.querySelector('small').textContent = '点一下开始';
+  try { ws && ws.close(); } catch (e) {}
+  ws = null;
+  try { player && player.node && player.node.disconnect(); } catch (e) {}
+  try { gain && gain.disconnect(); } catch (e) {}
+  try { keepAliveNode && keepAliveNode.stop(); keepAliveNode && keepAliveNode.disconnect(); } catch (e) {}
+  keepAliveNode = null;
+  player = gain = null;
+  try { ctx && ctx.close(); } catch (e) {}
+  ctx = null;
+  if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
+  const v = document.getElementById('keepalive');
+  if (v) { try { v.pause(); } catch (e) {} }
+  st.textContent = '未连接'; st.className = '';
+  bufEl.textContent = '—'; bufEl.className = '';
+}
+
+btn.onclick = start;
+
+setInterval(() => {
+  if (!running) return;
+  const now = performance.now();
+  if (lastRateT === 0) { lastRateT = now; rateBytes = recvBytes; return; }
+  const dt = (now - lastRateT) / 1000;
+  if (dt < 0.4) return;
+  const kbps = (recvBytes - rateBytes) / dt / 1024;
+  rateBytes = recvBytes; lastRateT = now;
+  pktEl.textContent = `${kbps.toFixed(0)} KB/s`;
+  pktEl.className = kbps < 120 && kbps > 0 ? 'warn' : '';
+}, 500);
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && running) {
+    if (ctx && ctx.state === 'suspended') {
+      ctx.resume().then(() => log('AudioContext resumed')).catch(() => {});
+    }
+    if (!wakeLock) keepAwake();
+    // WebSocket 若已断，立刻重连
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      log('页面恢复，重连 WebSocket');
+      connect();
+    }
+  }
+});
+
+// 页面被系统冻结前会触发 pagehide，记录状态
+window.addEventListener('pagehide', () => log('page hidden by system'));
+window.addEventListener('pageshow', e => log('page shown, persisted=' + e.persisted));
+
+// 定期自检：AudioContext 被挂起就救回来
+setInterval(() => {
+  if (!running) return;
+  if (ctx && ctx.state === 'suspended') {
+    ctx.resume().then(() => log('自动恢复 AudioContext')).catch(() => {});
+  }
+  if (!ws || ws.readyState === WebSocket.CLOSED) {
+    log('检测到 WS 已断，重连');
+    connect();
+  }
+}, 5000);
+</script>
+</body>
+</html>

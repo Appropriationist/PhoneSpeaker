@@ -1,0 +1,145 @@
+package com.phonespeaker.app
+
+import android.util.Log
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 监听 PC 端的 UDP 广播，自动发现局域网里的「手机音响」服务。
+ *
+ * PC 每秒广播：PHONESPEAKER_V1|端口|主机名|系统版本
+ * 手机收到后解析出 IP 和端口，用户点一下就能连，不用手输。
+ */
+object Discovery {
+
+    private const val TAG = "PhoneSpeaker"
+    const val BEACON_PORT = 47800
+    private const val MAGIC = "PHONESPEAKER_V1"
+
+    data class FoundPC(val host: String, val port: Int, val name: String) {
+        val url: String get() = "ws://$host:$port/ws"
+        val display: String get() = "$name ($host:$port)"
+    }
+
+    private val running = AtomicBoolean(false)
+    private var socket: DatagramSocket? = null
+    private var thread: Thread? = null
+
+    /** 发现结果回调（在主线程外，调用方自己切线程） */
+    @Volatile var onFound: ((List<FoundPC>) -> Unit)? = null
+
+    private val found = LinkedHashMap<String, FoundPC>()
+    private val lock = Any()
+
+    fun start() {
+        if (running.getAndSet(true)) return
+
+        thread = Thread({
+            try {
+                val sock = DatagramSocket(null)
+                sock.reuseAddress = true
+                sock.bind(InetSocketAddress(BEACON_PORT))
+                sock.soTimeout = 1000
+                socket = sock
+
+                val buf = ByteArray(512)
+                var lastSweep = System.currentTimeMillis()
+
+                while (running.get()) {
+                    try {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+
+                        val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                        val parts = text.split("|")
+                        if (parts.size < 4 || parts[0] != MAGIC) continue
+
+                        val port = parts[1].toIntOrNull() ?: continue
+                        val name = parts[2]
+                        val host = pkt.address.hostAddress ?: continue
+
+                        val pc = FoundPC(host, port, name)
+                        var changed = false
+                        synchronized(lock) {
+                            val key = "$host:$port"
+                            if (found[key] != pc) {
+                                found[key] = pc
+                                changed = true
+                            }
+                        }
+                        if (changed) notifyListeners()
+
+                    } catch (_: SocketTimeoutException) {
+                        // 每秒清理一次超时的（超过 5 秒没广播视为离线）
+                        val now = System.currentTimeMillis()
+                        if (now - lastSweep > 5000) {
+                            lastSweep = now
+                            sweep()
+                        }
+                    } catch (e: Exception) {
+                        if (!running.get()) break
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "discovery bind failed", e)
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+                socket = null
+            }
+        }, "Discovery").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private var lastSeen = HashMap<String, Long>()
+
+    private fun sweep() {
+        val now = System.currentTimeMillis()
+        var changed = false
+        synchronized(lock) {
+            val it = found.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                val t = lastSeen[e.key] ?: 0
+                if (now - t > 6000) {
+                    it.remove()
+                    lastSeen.remove(e.key)
+                    changed = true
+                }
+            }
+        }
+        if (changed) notifyListeners()
+    }
+
+    private fun notifyListeners() {
+        val snapshot = synchronized(lock) { found.values.toList() }
+        try { onFound?.invoke(snapshot) } catch (_: Exception) {}
+    }
+
+    /** 主动探测：向广播地址发一个空包，催促 PC 立即回广播 */
+    fun poke() {
+        try {
+            val sock = socket ?: return
+            val payload = "PHONESPEAKER_DISCOVER".toByteArray()
+            sock.broadcast = true
+            sock.send(DatagramPacket(payload, payload.size,
+                InetAddress.getByName("255.255.255.255"), BEACON_PORT))
+        } catch (_: Exception) {}
+    }
+
+    fun stop() {
+        running.set(false)
+        try { socket?.close() } catch (_: Exception) {}
+        socket = null
+        try { thread?.join(500) } catch (_: Exception) {}
+        thread = null
+        synchronized(lock) { found.clear(); lastSeen.clear() }
+    }
+
+    fun current(): List<FoundPC> = synchronized(lock) { found.values.toList() }
+}
