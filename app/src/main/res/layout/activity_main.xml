@@ -4,58 +4,102 @@
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:background="#0B0D12"
-    android:padding="20dp">
+    android:padding="22dp">
 
+    <!-- 顶部标题 -->
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="🔊 手机音响"
-        android:textSize="28sp"
+        android:text="手机音响"
+        android:textSize="24sp"
         android:textStyle="bold"
         android:textColor="#E8EDF7"
-        android:layout_marginTop="28dp"
+        android:layout_marginTop="20dp"
         android:layout_gravity="center_horizontal" />
 
-    <TextView
-        android:layout_width="wrap_content"
+    <!-- 状态卡片 -->
+    <LinearLayout
+        android:id="@+id/cardStatus"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="把手机变成电脑的音响"
-        android:textSize="13sp"
-        android:textColor="#7D8798"
-        android:layout_marginTop="6dp"
-        android:layout_marginBottom="28dp"
-        android:layout_gravity="center_horizontal" />
+        android:orientation="vertical"
+        android:background="#141821"
+        android:padding="20dp"
+        android:layout_marginTop="20dp">
 
-    <!-- 大按钮：连接/停止 -->
+        <TextView
+            android:id="@+id/tvBigStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="未连接"
+            android:textSize="26sp"
+            android:textStyle="bold"
+            android:textColor="#7D8798"
+            android:gravity="center" />
+
+        <TextView
+            android:id="@+id/tvSubStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="点击下方按钮开始"
+            android:textSize="13sp"
+            android:textColor="#5A6478"
+            android:gravity="center"
+            android:layout_marginTop="8dp" />
+
+        <!-- 延迟显示（大号） -->
+        <LinearLayout
+            android:id="@+id/panelLatency"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center"
+            android:layout_marginTop="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvLatencyValue"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="0"
+                android:textSize="40sp"
+                android:textStyle="bold"
+                android:textColor="#38E0A8"
+                android:fontFamily="monospace" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="ms"
+                android:textSize="16sp"
+                android:textColor="#5A6478"
+                android:layout_gravity="bottom"
+                android:layout_marginBottom="8dp"
+                android:layout_marginStart="4dp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 主按钮 -->
     <Button
         android:id="@+id/btnToggle"
         android:layout_width="match_parent"
-        android:layout_height="72dp"
+        android:layout_height="68dp"
         android:text="开始"
         android:textSize="18sp"
         android:textStyle="bold"
         android:textColor="#0B0D12"
         android:backgroundTint="#38E0A8"
-        android:layout_marginBottom="20dp" />
+        android:layout_marginTop="20dp" />
 
-    <!-- 状态条 -->
+    <!-- 可连接的电脑 -->
     <TextView
-        android:id="@+id/tvStatus"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="未连接"
-        android:textSize="13sp"
-        android:textColor="#7D8798"
-        android:gravity="center"
-        android:layout_marginBottom="20dp" />
-
-    <!-- 发现的电脑列表 -->
-    <TextView
+        android:id="@+id/tvPcTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="可连接的电脑"
         android:textSize="12sp"
         android:textColor="#5A6478"
+        android:layout_marginTop="24dp"
         android:layout_marginBottom="8dp" />
 
     <ListView
@@ -72,12 +116,10 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:text="正在搜索局域网内的电脑…\n\n① 确保手机和电脑连同一个 WiFi\n② 确保电脑上已打开「手机音响」"
+        android:text="正在搜索电脑…"
         android:textSize="13sp"
         android:textColor="#5A6478"
-        android:gravity="center"
-        android:lineSpacingExtra="6dp"
-        android:visibility="gone" />
+        android:gravity="center" />
 
     <!-- 手动输入（折叠） -->
     <TextView
@@ -87,29 +129,21 @@
         android:text="找不到？手动输入地址"
         android:textSize="12sp"
         android:textColor="#38E0A8"
-        android:padding="10dp"
-        android:layout_gravity="center_horizontal"
-        android:layout_marginTop="8dp" />
+        android:padding="12dp"
+        android:layout_gravity="center_horizontal" />
 
-    <LinearLayout
-        android:id="@+id/panelManual"
+    <EditText
+        android:id="@+id/etUrl"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:visibility="gone">
-
-        <EditText
-            android:id="@+id/etUrl"
-            android:layout_width="match_parent"
-            android:layout_height="46dp"
-            android:hint="ws://192.168.5.5:8765/ws"
-            android:textSize="13sp"
-            android:textColor="#38E0A8"
-            android:textColorHint="#4A5468"
-            android:background="#141821"
-            android:padding="12dp"
-            android:inputType="textUri"
-            android:singleLine="true" />
-    </LinearLayout>
+        android:layout_height="46dp"
+        android:hint="ws://192.168.5.5:8765/ws"
+        android:textSize="13sp"
+        android:textColor="#38E0A8"
+        android:textColorHint="#4A5468"
+        android:background="#141821"
+        android:padding="12dp"
+        android:inputType="textUri"
+        android:singleLine="true"
+        android:visibility="gone" />
 
 </LinearLayout>

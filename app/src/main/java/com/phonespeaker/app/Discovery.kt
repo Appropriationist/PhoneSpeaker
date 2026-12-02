@@ -37,6 +37,10 @@ object Discovery {
 
     fun start() {
         if (running.getAndSet(true)) return
+        // 清掉上一次残留的 socket / thread，保证可以重复 start
+        try { socket?.close() } catch (_: Exception) {}
+        socket = null
+        thread = null
 
         thread = Thread({
             try {
@@ -63,6 +67,7 @@ object Discovery {
                         val host = pkt.address.hostAddress ?: continue
 
                         val pc = FoundPC(host, port, name)
+                        Log.i(TAG, "收到广播: $host:$port ($name)")
                         var changed = false
                         synchronized(lock) {
                             val key = "$host:$port"
@@ -89,6 +94,7 @@ object Discovery {
             } finally {
                 try { socket?.close() } catch (_: Exception) {}
                 socket = null
+                Log.i(TAG, "discovery stopped")
             }
         }, "Discovery").apply {
             isDaemon = true
@@ -139,6 +145,7 @@ object Discovery {
         try { thread?.join(500) } catch (_: Exception) {}
         thread = null
         synchronized(lock) { found.clear(); lastSeen.clear() }
+        // 允许下次 start 重新绑定
     }
 
     fun current(): List<FoundPC> = synchronized(lock) { found.values.toList() }

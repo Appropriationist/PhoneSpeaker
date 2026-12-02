@@ -20,10 +20,18 @@ class MainActivity : AppCompatActivity() {
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var pcs: List<Discovery.FoundPC> = emptyList()
     private var adapter: ArrayAdapter<String>? = null
-    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // 首次启动 → 跳向导
+        val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("guide_done", false)) {
+            startActivity(Intent(this, GuideActivity::class.java))
+            finish()
+            return
+        }
+
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -31,22 +39,15 @@ class MainActivity : AppCompatActivity() {
 
         requestNotificationPermission()
 
-        // Android 需要 MulticastLock 才能收到 UDP 广播
-        try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
-            multicastLock = wm.createMulticastLock("PhoneSpeakerDiscover").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (_: Exception) {}
-
-        // 启动自动发现
+        // Discovery 与 MulticastLock 由 App（Application）统一管理，
+        // Activity 只负责消费结果，避免生命周期错乱导致发现停止。
         Discovery.onFound = { list ->
             handler.post {
                 pcs = list
                 refreshList()
             }
         }
+        pcs = Discovery.current()
         Discovery.start()
         Discovery.poke()
 
@@ -58,27 +59,40 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnToggle.setOnClickListener {
-            if (AudioService.isRunning) stopPlayback() else {
+            if (AudioService.isRunning) {
+                stopPlayback()
+            } else {
                 val pc = pcs.firstOrNull()
                 if (pc != null) {
                     bind(pc)
                     startPlayback(pc.url)
                 } else {
-                    Toast.makeText(this, "还没搜到电脑，请确认在同一 WiFi", Toast.LENGTH_SHORT).show()
+                    val saved = getSavedUrl()
+                    if (saved.isNotEmpty()) startPlayback(saved)
+                    else Toast.makeText(this, "还没搜到电脑，请确认在同一 WiFi", Toast.LENGTH_SHORT).show()
                 }
             }
         }
 
         // 手动输入
         binding.tvManual.setOnClickListener {
-            val shown = binding.panelManual.visibility == View.VISIBLE
-            binding.panelManual.visibility = if (shown) View.GONE else View.VISIBLE
+            val shown = binding.etUrl.visibility == View.VISIBLE
+            binding.etUrl.visibility = if (shown) View.GONE else View.VISIBLE
+            if (!shown) binding.etUrl.setText(getSavedUrl())
         }
-        binding.etUrl.setText(getSavedUrl())
+        binding.etUrl.setOnEditorActionListener { v, _, _ ->
+            val url = v.text.toString().trim()
+            if (url.startsWith("ws://")) {
+                getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    .edit().putString("url", url).apply()
+                startPlayback(url)
+            }
+            true
+        }
 
         refreshList()
 
-        // 如果之前连过，自动重连
+        // 自动重连上次的地址
         val saved = getSavedUrl()
         if (saved.isNotEmpty() && !AudioService.isRunning) {
             startPlayback(saved)
@@ -102,10 +116,12 @@ class MainActivity : AppCompatActivity() {
         if (pcs.isEmpty()) {
             binding.listPc.visibility = View.GONE
             binding.tvEmpty.visibility = View.VISIBLE
+            binding.tvPcTitle.visibility = View.GONE
         } else {
             binding.listPc.visibility = View.VISIBLE
             binding.tvEmpty.visibility = View.GONE
-            val labels = pcs.map { it.display }
+            binding.tvPcTitle.visibility = View.VISIBLE
+            val labels = pcs.map { "📻  ${it.name}\n     ${it.host}:${it.port}" }
             adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels).also {
                 binding.listPc.adapter = it
             }
@@ -154,15 +170,41 @@ class MainActivity : AppCompatActivity() {
     private val ticker = object : Runnable {
         override fun run() {
             if (!isFinishing) {
-                val sb = StringBuilder()
-                if (AudioService.isRunning) {
-                    sb.append(if (AudioService.connected) "已连接" else "连接中…")
-                    if (AudioService.latencyMs > 0) sb.append("  ·  ${AudioService.latencyMs} ms")
-                } else {
-                    sb.append(if (pcs.isEmpty()) "未发现电脑" else "发现 ${pcs.size} 台电脑，点击连接")
+                val running = AudioService.isRunning
+                val connected = AudioService.connected
+
+                when {
+                    running && connected -> {
+                        binding.tvBigStatus.text = "已连接"
+                        binding.tvBigStatus.setTextColor(0xFF38E0A8.toInt())
+                        binding.tvSubStatus.text = "电脑的声音正在这台手机上播放"
+                        binding.panelLatency.visibility = View.VISIBLE
+                        val lat = AudioService.latencyMs
+                        binding.tvLatencyValue.text = if (lat > 0) lat.toString() else "—"
+                        binding.tvLatencyValue.setTextColor(
+                            when {
+                                lat in 1..40 -> 0xFF38E0A8.toInt()
+                                lat in 41..80 -> 0xFFFFB648.toInt()
+                                lat > 80 -> 0xFFFF6E6E.toInt()
+                                else -> 0xFF7D8798.toInt()
+                            })
+                    }
+                    running -> {
+                        binding.tvBigStatus.text = "连接中…"
+                        binding.tvBigStatus.setTextColor(0xFFFFB648.toInt())
+                        binding.tvSubStatus.text = "正在连接电脑"
+                        binding.panelLatency.visibility = View.GONE
+                    }
+                    else -> {
+                        binding.tvBigStatus.text = "未连接"
+                        binding.tvBigStatus.setTextColor(0xFF7D8798.toInt())
+                        binding.tvSubStatus.text = if (pcs.isEmpty())
+                            "正在搜索电脑…" else "点击「开始」或选择下方电脑"
+                        binding.panelLatency.visibility = View.GONE
+                    }
                 }
-                binding.tvStatus.text = sb.toString()
-                binding.btnToggle.text = if (AudioService.isRunning) "停止" else "开始"
+
+                binding.btnToggle.text = if (running) "停止" else "开始"
                 handler.postDelayed(this, 400)
             }
         }
@@ -182,8 +224,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        Discovery.stop()
-        try { multicastLock?.release() } catch (_: Exception) {}
-        multicastLock = null
+        // Discovery / MulticastLock 归 App 管理，这里什么都不做。
     }
 }
