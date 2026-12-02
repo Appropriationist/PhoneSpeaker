@@ -29,3 +29,6 @@ node_modules/
 # 璋冭瘯鎴浘
 *.png
 !docs/*.png
+
+# 发布产物（走 GitHub Releases）
+release/
