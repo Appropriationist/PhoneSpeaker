@@ -4,6 +4,15 @@
 
 > Turn your phone into a PC speaker over your local network. No cloud, no accounts, no telemetry. ~20-30 ms end-to-end latency.
 
+## 下载
+
+| 平台 | 文件 | 大小 |
+|---|---|---|
+| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.0.0/PhoneSpeaker.exe) | 0.95 MB |
+| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.0.0/PhoneSpeaker.apk) | 4.87 MB |
+
+> 两个都要下载。电脑装 exe，手机装 apk。
+
 ---
 
 ## 特性
