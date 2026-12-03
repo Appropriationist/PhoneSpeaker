@@ -252,7 +252,7 @@ keytool -genkeypair -v -keystore release.keystore -alias phonespeaker \
 补充两点：
 
 - 项目名称「PhoneSpeaker / 手机音响」和图标不在授权范围内，fork 或二次分发请换一个名字，别让人误以为是官方版本。
-- 分发时必须保留 `LICENSE` 里的版权声明和免责声明。
+- 分发时必须保留 `LICENSE` 里的版权声明和免责声明，见 [NOTICE](NOTICE)。
 
 > 为什么选 GPL-3.0：这一类项目（[Sunshine](https://github.com/LizardByte/Sunshine)、[snapcast](https://github.com/snapcast/snapcast)、[moonlight-qt](https://github.com/moonlight-stream/moonlight-qt)）基本都是 GPL-3.0。copyleft 保证改过的东西必须回馈社区，不会被谁改一改就闭源卖钱。
 
