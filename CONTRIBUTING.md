@@ -91,4 +91,4 @@ cd android  # 实际在 app/
 
 ## 协议
 
-提交的代码将以 [PolyForm Noncommercial 1.0.0](LICENSE) 协议发布（源码公开，禁止商业使用）。
+提交的代码将以 [GPL-3.0](LICENSE) 协议发布（自由软件，改了再分发必须同样开源）。

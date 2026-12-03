@@ -26,7 +26,7 @@
 | **双向音量** | 电脑调音量，手机同步 |
 | **实时延迟显示** | 手机回传真实缓冲延迟，电脑主界面实时显示 |
 | **完全本地** | 音频数据永不离开局域网 |
-| **PolyForm Noncommercial 1.0.0** | 个人、学习、研究、公益随便用，**禁止商用** |
+| **GPL-3.0 协议** | 自由使用、修改、分发；改了再分发必须同样开源 |
 
 ---
 
@@ -170,7 +170,7 @@ AI 拿到这些真实数据，能给出比猜准得多的答案。
 | 压缩 | 无（无损） | Opus 有损 | 无 |
 | 自动发现 | ✅ UDP 广播 | ✅ | ✅ |
 | 免费 | ✅ 完全免费 | 部分功能收费 | ✅ |
-| 开源 | ✅ 源码公开 | ❌ | ❌ |
+| 开源 | ✅ GPL-3.0 | ❌ | ❌ |
 | 息屏播放 | ✅ | ✅ | ✅ |
 | 手机当麦克风 | ❌ | ✅ | ❌ |
 | 多设备同时播放 | ⚠️ 支持但未优化 | 付费版 | ❌ |
@@ -237,13 +237,14 @@ keytool -genkeypair -v -keystore release.keystore -alias phonespeaker \
 
 ## 协议
 
-[**PolyForm Noncommercial 1.0.0**](LICENSE) — 个人使用、学习、研究、 hobby 项目、公益组织、教育机构、政府机构都可以自由使用、修改、分发。**禁止任何商业用途。**
+[**GNU General Public License v3.0**](LICENSE) — 自由软件。随便用、随便改、随便分发，但**改了再分发必须同样开源**。
 
 具体说清楚：
 
-- ✅ **可以用**：自己装在电脑和手机上听歌、看电影、打游戏；改代码自己用；fork 出去做自己的版本；学校、公益组织、研究机构内部使用。
-- ❌ **不可以**：拿去卖（原版或改过的都算）；打包进商业产品；放在付费网盘、付费社群、应用商店里收费；用作商业服务的一部分；靠它接广告赚钱。
-- 📩 **想商用**：单独联系作者谈授权。
+- ✅ **可以用**：自己听歌、看电影、打游戏；改代码自己用；fork 出去做自己的版本；公司内部使用；放进自己的发行版或应用商店（附上源码即可）。
+- ✅ **可以卖**：原版或改过的都能卖，但必须把完整源码一起给买家，并且同样按 GPL-3.0 授权。
+- ❌ **不可以**：改完闭源拿去卖；把代码塞进闭源产品里；去掉版权声明；用专利去起诉本项目。
+- 📩 如果你只是想要个能用的东西，不用管这些，直接下载就行。
 
 > **官方发布渠道只有本仓库的 [Releases](https://github.com/Appropriationist/PhoneSpeaker/releases)。**
 > 第三方分发的安装包与本项目无关，请只从上面的链接下载。
@@ -251,9 +252,9 @@ keytool -genkeypair -v -keystore release.keystore -alias phonespeaker \
 补充两点：
 
 - 项目名称「PhoneSpeaker / 手机音响」和图标不在授权范围内，fork 或二次分发请换一个名字，别让人误以为是官方版本。
-- 分发时必须保留 `LICENSE` 里的 `Required Notice` 那行版权声明。
+- 分发时必须保留 `LICENSE` 里的版权声明和免责声明。
 
-> 注：因为限制商业使用，本项目不属于 OSI 定义的开源项目，而是「源码公开」（source-available）。
+> 为什么选 GPL-3.0：这一类项目（[Sunshine](https://github.com/LizardByte/Sunshine)、[snapcast](https://github.com/snapcast/snapcast)、[moonlight-qt](https://github.com/moonlight-stream/moonlight-qt)）基本都是 GPL-3.0。copyleft 保证改过的东西必须回馈社区，不会被谁改一改就闭源卖钱。
 
 ---
 
