@@ -132,11 +132,29 @@ class AudioService : Service() {
                 val ws = webSocket
                 if (ws != null && connected) {
                     val ms = latencyMs
-                    val json = "{\"type\":\"latency\",\"value\":$ms}"
+                    // 同时上报手机自己的网络类型，让电脑端显示真实链路
+                    val net = networkType()
+                    val json = "{\"type\":\"latency\",\"value\":$ms,\"net\":\"$net\"}"
                     ws.send(json)
                 }
             } catch (_: Exception) {}
         }
+    }
+
+    /** 手机当前走的是什么网络。 */
+    private fun networkType(): String {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as
+                android.net.ConnectivityManager
+            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+            when {
+                caps == null -> "未知"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "移动网络"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "USB/有线"
+                else -> "未知"
+            }
+        } catch (_: Exception) { "未知" }
     }
 
     private fun acquireWakeLock() {

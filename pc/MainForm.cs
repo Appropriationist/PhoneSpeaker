@@ -20,6 +20,7 @@ internal sealed class MainForm : Form
 
     private readonly Label _lblDevice = new();
     private readonly Label _lblClients = new();
+    private readonly Label _lblLink = new();
     private readonly Label _lblRate = new();
     private readonly Label _lblBuf = new();
     private readonly Label _lblUrl = new();
@@ -120,6 +121,7 @@ internal sealed class MainForm : Form
         int y = 14;
         AddRow(pnl, "播放设备", _lblDevice, ref y, dim);
         AddRow(pnl, "手机连接", _lblClients, ref y, dim);
+        AddRow(pnl, "电脑网卡", _lblLink, ref y, dim);
         AddRow(pnl, "传输速率", _lblRate, ref y, dim);
         AddRow(pnl, "端到端延迟", _lblBuf, ref y, dim);
 
@@ -138,7 +140,7 @@ internal sealed class MainForm : Form
         };
         Controls.Add(volTitle);
 
-        _lblVolume.Text = "100%";
+        _lblVolume.Text = "5%";
         _lblVolume.ForeColor = accent;
         _lblVolume.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
         _lblVolume.Location = new Point(440, 377);
@@ -148,7 +150,7 @@ internal sealed class MainForm : Form
 
         _volume.Minimum = 0;
         _volume.Maximum = 200;
-        _volume.Value = 100;
+        _volume.Value = 5;
         _volume.TickFrequency = 25;
         _volume.Location = new Point(20, 398);
         _volume.Size = new Size(480, 45);
@@ -241,7 +243,7 @@ internal sealed class MainForm : Form
         value.AutoEllipsis = true;
         p.Controls.Add(value);
 
-        y += 30;
+        y += 26;
     }
 
     private void Tick()
@@ -252,6 +254,36 @@ internal sealed class MainForm : Form
         int c = _server.ClientCount;
         _lblClients.Text = c > 0 ? $"{c} 台在线" : "未连接";
         _lblClients.ForeColor = c > 0 ? Color.FromArgb(56, 224, 168) : Color.FromArgb(255, 182, 72);
+
+        // 电脑网卡：只描述电脑这一端的接口类型，不代表手机怎么连的
+        var usb = NetworkHelper.GetUsbTethering();
+        if (usb != null)
+        {
+            _lblLink.Text = $"USB 直连 ({usb.IPv4})";
+            _lblLink.ForeColor = Color.FromArgb(56, 224, 168);
+        }        else
+        {
+            var links = NetworkHelper.Enumerate()
+                .Where(l => l.IsUp && l.Kind != NetworkHelper.LinkKind.Virtual).ToList();
+            if (links.Count > 0)
+            {
+                var l = links[0];
+                var label = l.Kind switch
+                {
+                    NetworkHelper.LinkKind.Ethernet => "有线",
+                    NetworkHelper.LinkKind.Wifi => "无线",
+                    NetworkHelper.LinkKind.UsbTethering => "USB",
+                    _ => "其他"
+                };
+                _lblLink.Text = $"{label} ({l.IPv4})";
+                _lblLink.ForeColor = Color.FromArgb(200, 210, 225);
+            }
+            else
+            {
+                _lblLink.Text = "—";
+                _lblLink.ForeColor = Color.FromArgb(125, 135, 152);
+            }
+        }
 
         long now = Interlocked.Read(ref _audio.BytesCaptured);
         _kbps = (now - _lastCaptured) * 2.0 / 1024.0;
@@ -436,7 +468,7 @@ internal sealed class MainForm : Form
                 @"Software\PhoneSpeaker");
             if (k != null)
             {
-                _volume.Value = Math.Clamp((int)(k.GetValue("Volume") ?? 100), 0, 200);
+                _volume.Value = Math.Clamp((int)(k.GetValue("Volume") ?? 5), 0, 200);
                 _chkCloseToTray.Checked = (int)(k.GetValue("CloseToTray") ?? 1) == 1;
             }
         }

@@ -26,7 +26,7 @@
 | **双向音量** | 电脑调音量，手机同步 |
 | **实时延迟显示** | 手机回传真实缓冲延迟，电脑主界面实时显示 |
 | **完全本地** | 音频数据永不离开局域网 |
-| **MIT 协议** | 随便用，随便改，随便卖 |
+| **MIT 协议** | 可商用、可修改、可再分发，保留版权声明即可 |
 
 ---
 
@@ -237,12 +237,22 @@ keytool -genkeypair -v -keystore release.keystore -alias phonespeaker \
 
 ## 协议
 
-[MIT](LICENSE) — 随便用，随便改，随便卖。
+[MIT](LICENSE) — 允许商用、修改、再分发，保留版权声明即可。
+
+> **官方发布渠道只有本仓库的 [Releases](https://github.com/Appropriationist/PhoneSpeaker/releases)。**
+> 第三方分发、二次打包的安装包与本项目无关，请只从上面的链接下载。
+
+补充两点，免得误会：
+
+- MIT 只授权**代码**。项目名称「PhoneSpeaker / 手机音响」和图标不在授权范围内，二次分发时请换一个名字，别让人误以为是官方版本。
+- 想卖可以，但得把 `LICENSE` 里的版权声明一起带上，并且不要声称是本项目的官方发行版。
 
 ---
 
 ## 致谢
 
-- [NAudio](https://github.com/naudio/NAudio) — Windows 音频
-- [OkHttp](https://square.github.io/okhttp/) — WebSocket 客户端
+- [NAudio](https://github.com/naudio/NAudio) — Windows 音频（MIT）
+- [QRCoder](https://github.com/codebude/QRCoder) — 二维码生成（MIT）
+- [OkHttp](https://square.github.io/okhttp/) — WebSocket 客户端（Apache-2.0）
+- AndroidX / Material Components — 界面组件（Apache-2.0）
 - 参考了 [Scream](https://github.com/duncanthrax/scream) 的 PCM 网络传输思路（但没用它，因为它需要内核驱动）

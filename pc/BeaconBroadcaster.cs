@@ -30,27 +30,61 @@ internal sealed class BeaconBroadcaster : IDisposable
     {
         try
         {
-            _udp = new UdpClient { EnableBroadcast = true };
-            _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _udp.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+            // 关键：每个本地网卡单独建一个 socket 并绑定到该网卡的 IP，
+            // 这样广播才会从正确的那块网卡发出去。
+            // 否则 USB 网络共享模式下，广播可能从 WiFi 网卡发出，手机收不到。
+            var sockets = new List<(UdpClient udp, List<IPEndPoint> targets)>();
 
-            var payload = BuildPayload();
-            var target = new IPEndPoint(IPAddress.Broadcast, BeaconPort);
+            foreach (var link in NetworkHelper.Enumerate())
+            {
+                if (!link.IsUp) continue;
+                if (link.Kind == NetworkHelper.LinkKind.Virtual) continue;
+                if (string.IsNullOrEmpty(link.IPv4)) continue;
+
+                try
+                {
+                    var udp = new UdpClient { EnableBroadcast = true };
+                    udp.Client.SetSocketOption(SocketOptionLevel.Socket,
+                        SocketOptionName.ReuseAddress, true);
+                    udp.Client.Bind(new IPEndPoint(IPAddress.Parse(link.IPv4), 0));
+
+                    var targets = new List<IPEndPoint>
+                    {
+                        new(IPAddress.Broadcast, BeaconPort)
+                    };
+                    targets.AddRange(DirectedBroadcastsFrom(link.IPv4));
+
+                    sockets.Add((udp, targets));
+                }
+                catch (Exception) { }
+            }
+
+            // 兜底：一块网卡都没绑上时，用任意地址
+            if (sockets.Count == 0)
+            {
+                var udp = new UdpClient { EnableBroadcast = true };
+                udp.Client.SetSocketOption(SocketOptionLevel.Socket,
+                    SocketOptionName.ReuseAddress, true);
+                udp.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+                sockets.Add((udp, new List<IPEndPoint>
+                {
+                    new(IPAddress.Broadcast, BeaconPort)
+                }));
+            }
+
+            _sockets = sockets;
 
             while (!_cts.IsCancellationRequested)
             {
-                try
-                {
-                    await _udp.SendAsync(payload, payload.Length, target);
+                var payload = BuildPayload();
 
-                    // 同时向每个本地网段的定向广播地址发一份，
-                    // 因为有些路由器会拦 255.255.255.255
-                    foreach (var ep in DirectedBroadcasts())
+                foreach (var (udp, targets) in sockets)
+                {
+                    foreach (var ep in targets)
                     {
-                        try { await _udp.SendAsync(payload, payload.Length, ep); } catch { }
+                        try { await udp.SendAsync(payload, payload.Length, ep); } catch { }
                     }
                 }
-                catch (Exception) { }
 
                 try { await Task.Delay(1000, _cts.Token); }
                 catch (OperationCanceledException) { return; }
@@ -59,10 +93,21 @@ internal sealed class BeaconBroadcaster : IDisposable
         catch (Exception) { }
     }
 
+    private List<(UdpClient udp, List<IPEndPoint> targets)>? _sockets;
+
     private byte[] BuildPayload()
     {
         var host = Dns.GetHostName();
-        var text = $"{Magic}|{_tcpPort}|{host}|{Environment.OSVersion.Version}";
+        var best = NetworkHelper.Enumerate()
+            .Where(l => l.IsUp && l.Kind != NetworkHelper.LinkKind.Virtual)
+            .ToList();
+
+        // 把最佳 IP 和类型一起广播出去：
+        //   手机端可以用它显示「USB 直连 / WiFi」
+        var kindLabel = best.Count > 0 ? NetworkHelper.KindLabel(best[0].Kind) : "";
+        var bestIp = best.Count > 0 ? best[0].IPv4 : "";
+
+        var text = $"{Magic}|{_tcpPort}|{host}|{Environment.OSVersion.Version}|{kindLabel}|{bestIp}";
         return Encoding.UTF8.GetBytes(text);
     }
 
@@ -98,9 +143,53 @@ internal sealed class BeaconBroadcaster : IDisposable
         return list;
     }
 
+    /// <summary>
+    /// 从指定网卡 IP 出发的定向广播地址。
+    /// USB 网络共享模式下必须指定源网卡，否则广播可能从 WiFi 网卡发出去、
+    /// 手机在 USB 网段收不到。
+    /// </summary>
+    private static IEnumerable<IPEndPoint> DirectedBroadcastsFrom(string sourceIp)
+    {
+        var list = new List<IPEndPoint>();
+        try
+        {
+            foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+
+                var props = ni.GetIPProperties();
+                var match = props.UnicastAddresses.FirstOrDefault(a =>
+                    a.Address.AddressFamily == AddressFamily.InterNetwork &&
+                    a.Address.ToString() == sourceIp);
+                if (match == null) continue;
+
+                var ip = match.Address.GetAddressBytes();
+                var mask = match.IPv4Mask?.GetAddressBytes();
+                if (mask == null || mask.Length != 4) continue;
+
+                var bcast = new byte[4];
+                for (int i = 0; i < 4; i++)
+                    bcast[i] = (byte)(ip[i] | (mask[i] ^ 0xFF));
+
+                var bip = new IPAddress(bcast);
+                if (bip.ToString() == "255.255.255.255") continue;
+                list.Add(new IPEndPoint(bip, BeaconPort));
+            }
+        }
+        catch { }
+        return list;
+    }
+
     public void Dispose()
     {
         _cts.Cancel();
         try { _udp?.Dispose(); } catch { }
+        if (_sockets != null)
+        {
+            foreach (var (udp, _) in _sockets)
+            {
+                try { udp.Dispose(); } catch { }
+            }
+        }
     }
 }

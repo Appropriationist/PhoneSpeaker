@@ -112,7 +112,13 @@ class GuideActivity : AppCompatActivity() {
    必须点「允许」
 
 4. 路由器是否开了「访客网络」或 AP 隔离？
-   换成主 WiFi 试试"""
+   换成主 WiFi 试试
+
+⚡ WiFi 实在不行？用 USB 线
+
+① 用数据线连电脑和手机
+② 手机弹出「USB 连接方式」→ 选「USB 网络共享」
+③ 点下面的「重新搜索」"""
                 binding.tvBody.visibility = View.VISIBLE
                 binding.panelResult.visibility = View.GONE
                 binding.tvStep2Detail.visibility = View.GONE

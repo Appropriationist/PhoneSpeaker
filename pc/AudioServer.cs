@@ -47,7 +47,7 @@ internal sealed class AudioServer : IDisposable
     public DateTime LastLatencyUpdate = DateTime.MinValue;
 
     private long _packetsRecent;
-    private volatile int _volume = 100;
+    private volatile int _volume = 5;
     private volatile bool _muted;
 
     public int Volume => _volume;

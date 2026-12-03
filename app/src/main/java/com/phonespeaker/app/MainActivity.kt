@@ -121,7 +121,12 @@ class MainActivity : AppCompatActivity() {
             binding.listPc.visibility = View.VISIBLE
             binding.tvEmpty.visibility = View.GONE
             binding.tvPcTitle.visibility = View.VISIBLE
-            val labels = pcs.map { "📻  ${it.name}\n     ${it.host}:${it.port}" }
+            val labels = pcs.map {
+                val icon = if (it.isUsb) "🔌" else "📻"
+                // 标注「电脑端」避免误解：这是 PC 的网卡类型，不是手机怎么连的
+                val tag = if (it.linkType.isNotEmpty()) "  ·  电脑端：${it.linkType}" else ""
+                "$icon  ${it.name}\n     ${it.host}:${it.port}$tag"
+            }
             adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels).also {
                 binding.listPc.adapter = it
             }

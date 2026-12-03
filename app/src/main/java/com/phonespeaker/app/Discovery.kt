@@ -20,9 +20,24 @@ object Discovery {
     const val BEACON_PORT = 47800
     private const val MAGIC = "PHONESPEAKER_V1"
 
-    data class FoundPC(val host: String, val port: Int, val name: String) {
+    data class FoundPC(
+        val host: String,
+        val port: Int,
+        val name: String,
+        val linkType: String = "",   // 有线 / 无线 / USB 网络共享
+        val bestIp: String = ""
+    ) {
         val url: String get() = "ws://$host:$port/ws"
-        val display: String get() = "$name ($host:$port)"
+
+        /** 列表里显示的文字 */
+        val display: String
+            get() {
+                val tag = if (linkType.isNotEmpty()) " · $linkType" else ""
+                return "$name$tag\n$host:$port"
+            }
+
+        /** 是否是 USB 连接（延迟更稳） */
+        val isUsb: Boolean get() = linkType.contains("USB")
     }
 
     private val running = AtomicBoolean(false)
@@ -64,10 +79,13 @@ object Discovery {
 
                         val port = parts[1].toIntOrNull() ?: continue
                         val name = parts[2]
+                        // 新版本多了两个字段：连接方式、最佳 IP
+                        val linkType = parts.getOrNull(4) ?: ""
+                        val bestIp = parts.getOrNull(5) ?: ""
                         val host = pkt.address.hostAddress ?: continue
 
-                        val pc = FoundPC(host, port, name)
-                        Log.i(TAG, "收到广播: $host:$port ($name)")
+                        val pc = FoundPC(host, port, name, linkType, bestIp)
+                        Log.i(TAG, "收到广播: $host:$port ($name) [$linkType]")
                         var changed = false
                         synchronized(lock) {
                             val key = "$host:$port"

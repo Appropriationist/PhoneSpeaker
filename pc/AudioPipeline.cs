@@ -34,6 +34,9 @@ internal sealed class AudioPipeline : IDisposable
     public double LastIntervalMs;
     public long CallbackCount;
 
+    /// <summary>当前自动增益（1.0 = 无衰减，0.25 = -12dB）。</summary>
+    public volatile float CurrentGain = 1f;
+
     public void Start()
     {
         lock (_sync)
@@ -150,6 +153,8 @@ internal sealed class AudioPipeline : IDisposable
                             {
                                 _ring.Write(conv.Output, 0, n);
                                 Interlocked.Add(ref BytesCaptured, n);
+                                // 把 AGC 增益暴露出去，界面上能看到是否在压缩
+                                CurrentGain = conv.CurrentGain;
                             }
                         }
 
@@ -290,9 +295,39 @@ internal sealed class AudioPipeline : IDisposable
                 n = srcFrames * BytesPerFrame;
             }
 
+            // ── 削波保护 ──
+            // kX 的 SPDIF/AC3 路径会额外放大信号（实测 +8~9dB），
+            // 峰值经常冲到 1.2~1.4，直接截断会产生硬削波失真。
+            //
+            // 双保险：
+            //   1. 固定前置衰减 -3dB，先吃掉 kX 的一部分增益
+            //   2. AGC 把峰值压在 0.75 以下（比 0.9 更保守，留足余量）
+            const float preAtten = 0.708f;   // -3dB，先降一档
+
+            float blockPeak = 0f;
             for (int i = 0; i < srcFrames * 2; i++)
             {
-                float v = src[i];
+                float a = Math.Abs(src[i]) * preAtten;
+                if (a > blockPeak) blockPeak = a;
+            }
+
+            if (blockPeak > 0.75f)
+            {
+                float targetGain = 0.75f / blockPeak;
+                if (targetGain < _agc) _agc = targetGain;
+            }
+            else
+            {
+                if (_agc < 1f) _agc = MathF.Min(1f, _agc * 1.01f);
+            }
+
+            if (_agc < 0.2f) _agc = 0.2f;
+
+            float totalGain = preAtten * _agc;
+
+            for (int i = 0; i < srcFrames * 2; i++)
+            {
+                float v = src[i] * totalGain;
                 if (v > 1f) v = 1f; else if (v < -1f) v = -1f;
                 short s = (short)(v * 32767f);
                 _out[i * 2] = (byte)(s & 0xFF);
@@ -300,6 +335,12 @@ internal sealed class AudioPipeline : IDisposable
             }
             return n;
         }
+
+        // 自动增益（1.0 = 不衰减）
+        private float _agc = 1f;
+
+        /// <summary>当前总增益，供诊断显示。</summary>
+        public float CurrentGain => _agc * 0.708f;
 
         private unsafe void Decode(IntPtr ptr, int frames, float[] dst)
         {
