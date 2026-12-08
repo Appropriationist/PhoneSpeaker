@@ -140,7 +140,7 @@ internal sealed class MainForm : Form
         };
         Controls.Add(volTitle);
 
-        _lblVolume.Text = "5%";
+        _lblVolume.Text = "100%";
         _lblVolume.ForeColor = accent;
         _lblVolume.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
         _lblVolume.Location = new Point(440, 377);
@@ -150,7 +150,7 @@ internal sealed class MainForm : Form
 
         _volume.Minimum = 0;
         _volume.Maximum = 200;
-        _volume.Value = 5;
+        _volume.Value = 100;
         _volume.TickFrequency = 25;
         _volume.Location = new Point(20, 398);
         _volume.Size = new Size(480, 45);
@@ -468,7 +468,7 @@ internal sealed class MainForm : Form
                 @"Software\PhoneSpeaker");
             if (k != null)
             {
-                _volume.Value = Math.Clamp((int)(k.GetValue("Volume") ?? 5), 0, 200);
+                _volume.Value = Math.Clamp((int)(k.GetValue("Volume") ?? 100), 0, 200);
                 _chkCloseToTray.Checked = (int)(k.GetValue("CloseToTray") ?? 1) == 1;
             }
         }

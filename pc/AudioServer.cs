@@ -47,7 +47,7 @@ internal sealed class AudioServer : IDisposable
     public DateTime LastLatencyUpdate = DateTime.MinValue;
 
     private long _packetsRecent;
-    private volatile int _volume = 5;
+    private volatile int _volume = 100;
     private volatile bool _muted;
 
     public int Volume => _volume;
@@ -192,6 +192,7 @@ internal sealed class AudioServer : IDisposable
                         ringMs = new { min = rs.min, med = rs.med, p95 = rs.p95, max = rs.max },
                         volume = _volume,
                         muted = _muted,
+                        agc = Math.Round(_audio.CurrentGain, 3),
                         flowing = IsFlowing,
                         phoneLatencyMs = _phoneLatencyMs
                     }));
@@ -338,11 +339,17 @@ internal sealed class AudioServer : IDisposable
         const int MaxSendMs = 40;
         const int MaxBufferMs = 50;
         const int IdleGraceMs = 100;
+        // 静音超过这么久就彻底停发。手机端 ring 空了会自己写本地静音，
+        // 服务端一直灌静音包只会白占上行带宽（实测能跑到 20 Mbps）。
+        const int IdleStopMs = 500;
 
         var pending = new byte[AudioPipeline.BytesPerMs * MaxSendMs];
         var clock = System.Diagnostics.Stopwatch.StartNew();
         long lastRealMs = 0;
         bool wasEmpty = true;
+        // 已经补出去的静音时长。用来把补包限制在"实时速度"，
+        // 绝不允许超前于真实经过的时间。
+        long silenceSentMs = 0;
 
         try { _ = TimeBeginPeriod(1); } catch { }
 
@@ -364,6 +371,7 @@ internal sealed class AudioServer : IDisposable
                     wasEmpty = false;
                     clock.Restart();
                     lastRealMs = 0;
+                    silenceSentMs = 0;
                 }
 
                 int avail = _audio.Ring.Available;
@@ -377,6 +385,8 @@ internal sealed class AudioServer : IDisposable
                     if (got <= 0) { Thread.Sleep(PollMs); continue; }
                     payload = got == pending.Length ? pending : pending[..got];
                     lastRealMs = clock.ElapsedMilliseconds;
+                    // 有真实音频了，静音补发计数归零
+                    silenceSentMs = 0;
                 }
                 else
                 {
@@ -387,12 +397,29 @@ internal sealed class AudioServer : IDisposable
                         continue;
                     }
 
-                    int fillMs = Math.Min(MaxSendMs, Math.Max(50, (int)sinceLast));
+                    // 静音太久：直接停发，让手机端自己静音。
+                    // 手机 AudioService 的 playLoop 在 ring 空时会写本地静音，
+                    // 所以停发不会导致爆音，也不会断连。
+                    if (sinceLast > IdleStopMs)
+                    {
+                        Thread.Sleep(50);
+                        continue;
+                    }
+
+                    // 补静音只能补"欠下的"时长，不能超前。
+                    // 欠账 = 真实经过时间 - 已补静音时长，最多补 MaxSendMs。
+                    long owed = sinceLast - silenceSentMs;
+                    if (owed < 1) { Thread.Sleep(PollMs); continue; }
+
+                    int fillMs = (int)Math.Min(MaxSendMs, owed);
                     int fillBytes = fillMs * AudioPipeline.BytesPerMs;
                     if (fillBytes > pending.Length) fillBytes = pending.Length;
                     fillBytes = fillBytes / AudioPipeline.BytesPerFrame * AudioPipeline.BytesPerFrame;
+                    if (fillBytes <= 0) { Thread.Sleep(PollMs); continue; }
+
                     Array.Clear(pending, 0, fillBytes);
                     payload = fillBytes == pending.Length ? pending : pending[..fillBytes];
+                    silenceSentMs += fillMs;
                     Interlocked.Increment(ref SilenceFills);
                 }
 
