@@ -393,7 +393,9 @@ internal sealed class AudioServer : IDisposable
                     long sinceLast = clock.ElapsedMilliseconds - lastRealMs;
                     if (sinceLast < IdleGraceMs)
                     {
-                        Thread.Sleep(PollMs);
+                        // 事件驱动：等新数据到来，而不是每 2ms 醒来空转。
+                        // 超时取 IdleGraceMs 剩余量，保证静音判定不会推迟。
+                        _audio.Ring.WaitForData((int)Math.Max(1, IdleGraceMs - sinceLast));
                         continue;
                     }
 
@@ -402,7 +404,8 @@ internal sealed class AudioServer : IDisposable
                     // 所以停发不会导致爆音，也不会断连。
                     if (sinceLast > IdleStopMs)
                     {
-                        Thread.Sleep(50);
+                        // 长时间静音，阻塞等待新音频，彻底不占 CPU
+                        _audio.Ring.WaitForData(1000);
                         continue;
                     }
 

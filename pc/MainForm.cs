@@ -35,8 +35,11 @@ internal sealed class MainForm : Form
     private readonly LevelMeter _meter = new();
     private readonly System.Windows.Forms.Timer _timer;
 
-    private int _lastCaptured;
+    private long _lastCaptured;
     private double _kbps;
+    private long _lastLinkProbeMs;
+    private string _cachedLinkText = "—";
+    private Color _cachedLinkColor = Color.FromArgb(125, 135, 152);
     private bool _enabled = true;
     private bool _reallyExit;
 
@@ -246,6 +249,39 @@ internal sealed class MainForm : Form
         y += 26;
     }
 
+    /// <summary>
+    /// 探测当前链路。遍历网卡开销较大，由 Tick 限流到每 3 秒一次。
+    /// 电脑网卡只描述电脑这一端的接口类型，不代表手机怎么连的。
+    /// </summary>
+    private (string text, Color color) ProbeLinkTextCore()
+    {
+        var usb = NetworkHelper.GetUsbTethering();
+        if (usb != null)
+            return ($"USB 直连 ({usb.IPv4})", Color.FromArgb(56, 224, 168));
+
+        var links = NetworkHelper.Enumerate()
+            .Where(l => l.IsUp && l.Kind != NetworkHelper.LinkKind.Virtual).ToList();
+        if (links.Count == 0)
+            return ("—", Color.FromArgb(125, 135, 152));
+
+        var l = links[0];
+        var label = l.Kind switch
+        {
+            NetworkHelper.LinkKind.Ethernet => "有线",
+            NetworkHelper.LinkKind.Wifi => "无线",
+            NetworkHelper.LinkKind.UsbTethering => "USB",
+            _ => "其他"
+        };
+        return ($"{label} ({l.IPv4})", Color.FromArgb(200, 210, 225));
+    }
+
+    private void ProbeLinkText()
+    {
+        var (text, color) = ProbeLinkTextCore();
+        _cachedLinkText = text;
+        _cachedLinkColor = color;
+    }
+
     private void Tick()
     {
         var dev = _audio.DeviceName;
@@ -255,39 +291,22 @@ internal sealed class MainForm : Form
         _lblClients.Text = c > 0 ? $"{c} 台在线" : "未连接";
         _lblClients.ForeColor = c > 0 ? Color.FromArgb(56, 224, 168) : Color.FromArgb(255, 182, 72);
 
-        // 电脑网卡：只描述电脑这一端的接口类型，不代表手机怎么连的
-        var usb = NetworkHelper.GetUsbTethering();
-        if (usb != null)
+        // 网卡枚举要遍历 NetworkInterface.GetAllNetworkInterfaces() 并查 IP 属性，
+        // 是个开销不小的系统调用。原来每 500ms 在 UI 线程跑两次，会持续占用 CPU。
+        // 改成每 3 秒刷新一次，其余时候复用上次结果。
+        if (Environment.TickCount64 - _lastLinkProbeMs > 3000)
         {
-            _lblLink.Text = $"USB 直连 ({usb.IPv4})";
-            _lblLink.ForeColor = Color.FromArgb(56, 224, 168);
-        }        else
-        {
-            var links = NetworkHelper.Enumerate()
-                .Where(l => l.IsUp && l.Kind != NetworkHelper.LinkKind.Virtual).ToList();
-            if (links.Count > 0)
-            {
-                var l = links[0];
-                var label = l.Kind switch
-                {
-                    NetworkHelper.LinkKind.Ethernet => "有线",
-                    NetworkHelper.LinkKind.Wifi => "无线",
-                    NetworkHelper.LinkKind.UsbTethering => "USB",
-                    _ => "其他"
-                };
-                _lblLink.Text = $"{label} ({l.IPv4})";
-                _lblLink.ForeColor = Color.FromArgb(200, 210, 225);
-            }
-            else
-            {
-                _lblLink.Text = "—";
-                _lblLink.ForeColor = Color.FromArgb(125, 135, 152);
-            }
+            _lastLinkProbeMs = Environment.TickCount64;
+            ProbeLinkText();
         }
+        _lblLink.Text = _cachedLinkText;
+        _lblLink.ForeColor = _cachedLinkColor;
 
         long now = Interlocked.Read(ref _audio.BytesCaptured);
+        // 必须用 long 相减：BytesCaptured 是 long，转 int 后约 3 小时就会溢出成负数，
+        // 导致速率显示错乱、电平表乱跳。
         _kbps = (now - _lastCaptured) * 2.0 / 1024.0;
-        _lastCaptured = (int)now;
+        _lastCaptured = now;
         _lblRate.Text = _kbps > 1 ? $"{_kbps:F0} KB/s" : "idle";
 
         // 优先显示手机回传的真实端到端延迟
@@ -308,8 +327,13 @@ internal sealed class MainForm : Form
             _lblBuf.ForeColor = Color.FromArgb(232, 237, 247);
         }
 
-        _meter.Value = _kbps;
-        _meter.Invalidate();
+        // 电平表只在数值真正变化时重绘。静音时 _kbps 恒为 0，
+        // 原来无条件 Invalidate 会每秒触发两次全控件重绘，白白烧 CPU。
+        if (Math.Abs(_kbps - _meter.Value) > 0.5)
+        {
+            _meter.Value = _kbps;
+            _meter.Invalidate();
+        }
 
         _lblUrl.Text = _url;
     }
@@ -529,6 +553,11 @@ internal sealed class MainForm : Form
         public double Value;
         private const double Max = 220;
 
+        // 画笔缓存：原来每次 OnPaint 都 new 46 个 SolidBrush，
+        // 每秒重绘 2 次就是 92 个 GDI 对象/秒，会推高 GC 和句柄开销。
+        private static readonly SolidBrush OnBrush = new(Color.FromArgb(56, 224, 168));
+        private static readonly SolidBrush OffBrush = new(Color.FromArgb(38, 45, 58));
+
         public LevelMeter()
         {
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint
@@ -538,7 +567,8 @@ internal sealed class MainForm : Form
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
+            // 矩形填充不需要抗锯齿，关掉能省不少 CPU
+            g.SmoothingMode = SmoothingMode.None;
             int bars = 46, gap = 2;
             float bw = (Width - (bars - 1) * gap) / (float)bars;
             double frac = Math.Clamp(Value / Max, 0, 1);
@@ -548,13 +578,15 @@ internal sealed class MainForm : Form
             {
                 float x = i * (bw + gap);
                 bool on = i < lit;
-                var c = on
-                    ? Color.FromArgb(56, 224, 168)
-                    : Color.FromArgb(38, 45, 58);
-                using var br = new SolidBrush(c);
                 float h = on ? Height - 6 : 6;
-                g.FillRectangle(br, x, Height - h, bw, h);
+                g.FillRectangle(on ? OnBrush : OffBrush, x, Height - h, bw, h);
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            // 静态画刷归进程所有，不在这里释放
+            base.Dispose(disposing);
         }
     }
 }

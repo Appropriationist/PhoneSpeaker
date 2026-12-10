@@ -105,6 +105,8 @@ internal sealed class AudioPipeline : IDisposable
         var conv = new Converter();
         var sw = System.Diagnostics.Stopwatch.StartNew();
         long lastCallbackMs = 0;
+        // 空闲时的轮询间隔，随连续空轮询逐步放宽，有数据时立刻收回 5ms
+        int _idlePollMs = 5;
 
         while (!_stop)
         {
@@ -137,9 +139,16 @@ internal sealed class AudioPipeline : IDisposable
                     int packetSize = capture.GetNextPacketSize();
                     if (packetSize == 0)
                     {
-                        Thread.Sleep(1);   // 10ms 周期，1ms 轮询足够
+                        // 声卡 10ms 一块。这里不能等太长，否则音频会断流；
+                        // 也不能等太短，否则采集线程每秒醒上千次白烧 CPU。
+                        // 用 5ms：对 10ms 的块来说最坏只多 5ms 延迟，
+                        // 而唤醒次数从 1000 次/秒降到 200 次/秒。
+                        // 静音时逐步放宽到 9ms（此时没有数据可丢，只等新块到来）。
+                        Thread.Sleep(_idlePollMs);
+                        if (_idlePollMs < 9) _idlePollMs++;
                         continue;
                     }
+                    _idlePollMs = 5;
 
                     while (packetSize > 0)
                     {
