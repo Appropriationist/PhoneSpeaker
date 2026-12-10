@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -15,9 +15,9 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>CA1416;CS0414;WFAC010</NoWarn>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.2.0</Version>
-    <Product>手机音响</Product>
-    <FileDescription>把手机变成电脑的音响</FileDescription>
+    <Version>1.2.1</Version>
+    <Product>鎵嬫満闊冲搷</Product>
+    <FileDescription>鎶婃墜鏈哄彉鎴愮數鑴戠殑闊冲搷</FileDescription>
     <Copyright>PhoneSpeaker</Copyright>
   </PropertyGroup>
 
