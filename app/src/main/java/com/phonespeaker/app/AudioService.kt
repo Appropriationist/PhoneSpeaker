@@ -38,6 +38,10 @@ class AudioService : Service() {
         const val BYTES_PER_FRAME = 4          // 16bit 立体声
         const val BYTES_PER_MS = SAMPLE_RATE * BYTES_PER_FRAME / 1000
 
+        // 播放循环里缓冲区不足时的最大等待轮数。
+        // 每轮 Thread.sleep(2)，50 轮约 100ms。超过就判定为真的断流。
+        const val MAX_WAIT_LOOPS = 50
+
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
 
@@ -213,7 +217,7 @@ class AudioService : Service() {
         track.play()
         playing.set(true)
 
-        val chunk = ByteArray(BYTES_PER_MS * 20)   // 20ms 一块
+        val chunk = ByteArray(BYTES_PER_MS * 20)   // 单次最多写 20ms
         val silence = ByteArray(chunk.size)
         var emptyWriteCount = 0
 
@@ -221,8 +225,12 @@ class AudioService : Service() {
             while (playing.get()) {
                 val avail = ring.available
 
-                if (avail >= chunk.size) {
-                    val n = ring.read(chunk, 0, chunk.size)
+                // 按「实际有多少」读，而不是死等攒够 20ms。
+                // PC 端每 10ms 发一块，硬等 20ms 会让播放节奏和到达节奏错位，
+                // 表现就是周期性卡顿。只要有完整的一帧就立刻播出去。
+                if (avail >= BYTES_PER_FRAME) {
+                    val want = minOf(avail, chunk.size)
+                    val n = ring.read(chunk, 0, want)
                     val aligned = (n / BYTES_PER_FRAME) * BYTES_PER_FRAME
                     if (aligned > 0) {
                         if (volumeScale != 1.0f) applyVolume(chunk, aligned)
@@ -233,10 +241,20 @@ class AudioService : Service() {
                     }
                 }
 
-                // ring 快空了：写静音维持 FIFO 不空，避免 underrun 爆音
+                // 真的一点数据都没有了。
+                // 先短暂让出 CPU 等下一块到达，不要立刻写静音 ——
+                // 立刻补静音会把音频切成「有声 + 无声」交替，听感就是卡顿。
+                if (emptyWriteCount < MAX_WAIT_LOOPS) {
+                    emptyWriteCount++
+                    Thread.sleep(2)
+                    continue
+                }
+
+                // 连续约 100ms 没有任何数据：判定为断流。
+                // 写静音维持 AudioTrack FIFO，避免 underrun 爆音。
                 track.write(silence, 0, silence.size)
                 emptyWriteCount++
-                if (emptyWriteCount == 5) latencyMs = 0
+                if (emptyWriteCount >= MAX_WAIT_LOOPS + 5) latencyMs = 0
             }
         } catch (e: Exception) {
             Log.e(TAG, "playLoop error", e)

@@ -37,14 +37,68 @@ internal sealed class AudioPipeline : IDisposable
     /// <summary>当前自动增益（1.0 = 无衰减，0.25 = -12dB）。</summary>
     public volatile float CurrentGain = 1f;
 
+    /// <summary>
+    /// 找不到任何可用的播放设备时抛这个，调用方据此给出可操作的提示，
+    /// 而不是把 COM 的原始异常直接甩给用户。
+    /// </summary>
+    public sealed class NoAudioDeviceException : Exception
+    {
+        public IReadOnlyList<string> Devices { get; }
+
+        public NoAudioDeviceException(string message, IReadOnlyList<string> devices)
+            : base(message)
+        {
+            Devices = devices;
+        }
+    }
+
     public void Start()
     {
         lock (_sync)
         {
             StopNoLock();
+
+            // 先把所有 Render 设备列出来，没有就直接给明确原因。
+            // 之前这里直接调 GetDefaultAudioEndpoint，设备全被禁用时会抛
+            // COMException（0x80070490 找不到元素），用户完全看不懂。
+            IReadOnlyList<string> available;
+            try
+            {
+                available = ListDevices();
+            }
+            catch (Exception ex)
+            {
+                throw new NoAudioDeviceException(
+                    "无法枚举音频设备，音频服务可能没在运行。", Array.Empty<string>());
+            }
+
+            if (available.Count == 0)
+            {
+                throw new NoAudioDeviceException(
+                    "没有找到可用的播放设备。", available);
+            }
+
             MMDevice dev;
-            using (var en = new MMDeviceEnumerator())
+            try
+            {
+                using var en = new MMDeviceEnumerator();
                 dev = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            }
+            catch (Exception)
+            {
+                // 有设备但取不到默认设备（默认设备被禁用/未设置）：
+                // 直接拿第一个可用的顶上，不让程序起不来。
+                using var en = new MMDeviceEnumerator();
+                var first = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active)
+                               .FirstOrDefault();
+                if (first == null)
+                    throw new NoAudioDeviceException("没有找到可用的播放设备。", available);
+
+                StartCoreNoLock(first.ID, first.FriendlyName);
+                _pinned = false;
+                return;
+            }
+
             StartCoreNoLock(dev.ID, dev.FriendlyName);
             _pinned = false;
         }
@@ -57,15 +111,18 @@ internal sealed class AudioPipeline : IDisposable
             StopNoLock();
             using var en = new MMDeviceEnumerator();
             var all = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
+
+            if (all.Count == 0)
+                throw new NoAudioDeviceException("没有找到可用的播放设备。", Array.Empty<string>());
+
             var hit = all.FirstOrDefault(d =>
                 d.FriendlyName.Contains(nameFragment, StringComparison.OrdinalIgnoreCase));
 
             if (hit == null)
             {
-                log?.Invoke($"没找到 \"{nameFragment}\"，回退默认设备。可用：");
-                foreach (var d in all) log?.Invoke("   · " + d.FriendlyName);
-                var def = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                StartCoreNoLock(def.ID, def.FriendlyName);
+                log?.Invoke($"没找到 \"{nameFragment}\"，回退到 {all[0].FriendlyName}");
+                StartCoreNoLock(all[0].ID, all[0].FriendlyName);
+                _pinned = false;
                 return;
             }
 
@@ -105,8 +162,12 @@ internal sealed class AudioPipeline : IDisposable
         var conv = new Converter();
         var sw = System.Diagnostics.Stopwatch.StartNew();
         long lastCallbackMs = 0;
-        // 空闲时的轮询间隔，随连续空轮询逐步放宽，有数据时立刻收回 5ms
-        int _idlePollMs = 5;
+
+        // 轮询间隔固定 5ms，不再自适应放宽。
+        // 之前为了省 CPU 会在空闲时放宽到 9ms，但声卡是 10ms 一块，
+        // 9ms 的间隔正好可能错过块边界，表现为几十毫秒的空洞 —— 听感就是卡顿。
+        // 5ms 保证每个 10ms 块最多等 5ms 就能取到，不会漏块。
+        const int PollMs = 5;
 
         while (!_stop)
         {
@@ -139,16 +200,9 @@ internal sealed class AudioPipeline : IDisposable
                     int packetSize = capture.GetNextPacketSize();
                     if (packetSize == 0)
                     {
-                        // 声卡 10ms 一块。这里不能等太长，否则音频会断流；
-                        // 也不能等太短，否则采集线程每秒醒上千次白烧 CPU。
-                        // 用 5ms：对 10ms 的块来说最坏只多 5ms 延迟，
-                        // 而唤醒次数从 1000 次/秒降到 200 次/秒。
-                        // 静音时逐步放宽到 9ms（此时没有数据可丢，只等新块到来）。
-                        Thread.Sleep(_idlePollMs);
-                        if (_idlePollMs < 9) _idlePollMs++;
+                        Thread.Sleep(PollMs);
                         continue;
                     }
-                    _idlePollMs = 5;
 
                     while (packetSize > 0)
                     {

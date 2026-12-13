@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -40,6 +41,8 @@ internal sealed class MainForm : Form
     private long _lastLinkProbeMs;
     private string _cachedLinkText = "—";
     private Color _cachedLinkColor = Color.FromArgb(125, 135, 152);
+    // 恢复设置期间抑制控件事件，避免「恢复状态」被当成「用户操作」
+    private bool _loading;
     private bool _enabled = true;
     private bool _reallyExit;
 
@@ -203,7 +206,14 @@ internal sealed class MainForm : Form
         _chkAutostart.Location = new Point(26, 548);
         _chkAutostart.AutoSize = true;
         _chkAutostart.FlatStyle = FlatStyle.Flat;
-        _chkAutostart.CheckedChanged += (_, _) => SetAutostart(_chkAutostart.Checked);
+        _chkAutostart.CheckedChanged += (_, _) =>
+        {
+            // LoadSettings 恢复勾选状态时也会触发这个事件。
+            // 不拦掉的话，每次打开窗口都会去写一遍注册表，
+            // 在没有写权限的环境里就会弹「设置开机启动失败」。
+            if (_loading) return;
+            SetAutostart(_chkAutostart.Checked);
+        };
         Controls.Add(_chkAutostart);
 
         _chkCloseToTray.Text = "关闭时最小化到托盘";
@@ -486,19 +496,27 @@ internal sealed class MainForm : Form
 
     private void LoadSettings()
     {
+        _loading = true;
         try
         {
-            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-                @"Software\PhoneSpeaker");
-            if (k != null)
+            try
             {
-                _volume.Value = Math.Clamp((int)(k.GetValue("Volume") ?? 100), 0, 200);
-                _chkCloseToTray.Checked = (int)(k.GetValue("CloseToTray") ?? 1) == 1;
+                using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\PhoneSpeaker");
+                if (k != null)
+                {
+                    _volume.Value = Math.Clamp((int)(k.GetValue("Volume") ?? 100), 0, 200);
+                    _chkCloseToTray.Checked = (int)(k.GetValue("CloseToTray") ?? 1) == 1;
+                }
             }
-        }
-        catch { }
+            catch { }
 
-        _chkAutostart.Checked = AutostartEnabled();
+            _chkAutostart.Checked = AutostartEnabled();
+        }
+        finally
+        {
+            _loading = false;
+        }
     }
 
     private void SaveSettings()
@@ -519,25 +537,63 @@ internal sealed class MainForm : Form
         {
             using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
                 @"Software\Microsoft\Windows\CurrentVersion\Run");
-            return k?.GetValue("PhoneSpeaker") != null;
+            if (k?.GetValue("PhoneSpeaker") != null) return true;
         }
-        catch { return false; }
+        catch { }
+
+        // 注册表里没有时，再查计划任务（兜底方案）
+        return Installer.TaskExists();
     }
 
     private void SetAutostart(bool on)
+    {
+        // 先尝试注册表 Run（最简单，当前用户级，不需要管理员）
+        if (TrySetAutostartRegistry(on))
+        {
+            _chkAutostart.Checked = on;
+            return;
+        }
+
+        // 注册表写不进去（被安全软件/组策略限制），退到计划任务
+        bool ok = on ? Installer.InstallQuiet() : Installer.UninstallQuiet();
+        if (ok)
+        {
+            _chkAutostart.Checked = AutostartEnabled();
+            return;
+        }
+
+        // 两条路都不通：静默把勾选状态还原，不弹框打断用户。
+        // 具体原因写进日志，排查时看得到。
+        Debug.WriteLine($"[PhoneSpeaker] 开机自启设置失败（on={on}）");
+        _loading = true;
+        try { _chkAutostart.Checked = AutostartEnabled(); }
+        finally { _loading = false; }
+    }
+
+    private static bool TrySetAutostartRegistry(bool on)
     {
         try
         {
             using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
                 @"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
-            if (k == null) return;
-            if (on) k.SetValue("PhoneSpeaker", "\"" + Environment.ProcessPath + "\"");
-            else k.DeleteValue("PhoneSpeaker", throwOnMissingValue: false);
+            if (k == null) return false;
+
+            if (on)
+            {
+                var exe = Environment.ProcessPath;
+                if (string.IsNullOrEmpty(exe)) return false;
+                k.SetValue("PhoneSpeaker", "\"" + exe + "\"");
+            }
+            else
+            {
+                k.DeleteValue("PhoneSpeaker", throwOnMissingValue: false);
+            }
+            return true;
         }
         catch (Exception ex)
         {
-            MessageBox.Show("设置开机启动失败：" + ex.Message, "手机音响");
-            _chkAutostart.Checked = AutostartEnabled();
+            Debug.WriteLine("[PhoneSpeaker] 写 Run 键失败: " + ex.Message);
+            return false;
         }
     }
 

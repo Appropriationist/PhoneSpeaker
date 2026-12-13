@@ -64,9 +64,15 @@ internal static class Program
             if (pinDevice != null) audio.StartPinned(pinDevice, Log);
             else audio.Start();
         }
+        catch (AudioPipeline.NoAudioDeviceException ex)
+        {
+            ShowNoDeviceHelp(ex);
+            return 2;
+        }
         catch (Exception ex)
         {
-            MessageBox.Show("打开播放设备失败：\n" + ex.Message,
+            MessageBox.Show("打开播放设备失败：\n\n" + ex.Message +
+                            "\n\n请在「Windows 声音设置」里确认有启用的输出设备。",
                 "手机音响", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
@@ -107,6 +113,49 @@ internal static class Program
     }
 
     private static void Log(string msg) => Debug.WriteLine($"[PhoneSpeaker] {msg}");
+
+    /// <summary>
+    /// 没有可用播放设备时的提示。原来的报错是 COM 原始异常
+    /// （0x80070490 找不到元素），用户完全不知道该怎么办。
+    /// </summary>
+    private static void ShowNoDeviceHelp(AudioPipeline.NoAudioDeviceException ex)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine(ex.Message);
+        sb.AppendLine();
+        sb.AppendLine("请按顺序检查：");
+        sb.AppendLine();
+        sb.AppendLine("1. 声卡驱动是否安装并正常工作");
+        sb.AppendLine("   设备管理器 → 声音、视频和游戏控制器");
+        sb.AppendLine("   有黄色感叹号的设备需要先修复驱动。");
+        sb.AppendLine();
+        sb.AppendLine("2. Windows 是否识别到输出设备");
+        sb.AppendLine("   设置 → 系统 → 声音 → 输出");
+        sb.AppendLine("   如果列表是空的，说明系统层就没有可用声卡。");
+        sb.AppendLine();
+        sb.AppendLine("3. 音频服务是否在运行");
+        sb.AppendLine("   服务 → Windows Audio（Audiosrv）应为「正在运行」。");
+        sb.AppendLine();
+
+        if (ex.Devices.Count > 0)
+        {
+            sb.AppendLine("当前检测到的可用设备：");
+            foreach (var d in ex.Devices) sb.AppendLine("  · " + d);
+        }
+        else
+        {
+            sb.AppendLine("当前没有检测到任何可用的输出设备。");
+            sb.AppendLine();
+            sb.AppendLine("如果你刚卸载了声卡驱动，需要先装回驱动，");
+            sb.AppendLine("或者确认主板/独立声卡的驱动已正确安装。");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("命令行诊断：PhoneSpeaker.exe --list");
+
+        MessageBox.Show(sb.ToString(), "手机音响 — 没有可用的播放设备",
+            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
 
     private static void PrintHelp()
     {
