@@ -179,10 +179,10 @@ class AudioService : Service() {
         val minBuf = AudioTrack.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
         )
-        // 关键2：低延迟模式，但保留足够 buffer 防 underrun
-        // 用 LOW_LATENCY 能让系统给 fast path（小 FIFO），配合 URGENT_AUDIO 优先级
-        // 实际延迟取决于 ring 大小（60ms），AudioTrack buffer 只是防抖
-        val bufSize = maxOf(minBuf * 2, BYTES_PER_MS * 80)
+        // AudioTrack 缓冲区只用来吸收短时抖动，不该当成主缓冲。
+        // 之前设成 80ms，实测端到端延迟直接飙到 87ms —— 这个值就是延迟的主要来源。
+        // 30ms 足够吸收网络抖动，又能把延迟压下来。
+        val bufSize = maxOf(minBuf * 2, BYTES_PER_MS * 30)
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -205,8 +205,9 @@ class AudioService : Service() {
 
         audioTrack = track
 
-        // 关键3：起播前预缓冲 40ms（ring 容量 60ms，预缓冲 40ms 足够防抖又低延迟）
-        val preloadMs = 40
+        // 起播前预缓冲。20ms 足够让播放循环跑起来，
+        // 之前 40ms 纯粹是白加延迟。
+        val preloadMs = 20
         val preloadBytes = BYTES_PER_MS * preloadMs
         val preloadDeadline = System.currentTimeMillis() + 3000
         while (playing.get() && ring.available < preloadBytes) {
@@ -221,14 +222,22 @@ class AudioService : Service() {
         val silence = ByteArray(chunk.size)
         var emptyWriteCount = 0
 
+        // 每次至少攒够 5ms 再写，而不是一帧一帧挤。
+        // PC 端 10ms 一块，5ms 的门槛能保证：
+        //   - 不会因为死等 20ms 造成「有声/无声」交替（这是之前卡顿的原因）
+        //   - 也不会把缓冲区读空到 0，留出应对网络抖动的余量
+        val minChunk = BYTES_PER_MS * 5
+
+        // 系统音频管线的固定延迟（ms）。
+        // 由 dumpsys media.audio_flinger 实测：FastMixer mixPeriod=4ms、latency=21ms。
+        // 这是从「写入 AudioTrack」到「喇叭出声」不可避免的开销。
+        val SYSTEM_LATENCY_MS = 21
+
         try {
             while (playing.get()) {
                 val avail = ring.available
 
-                // 按「实际有多少」读，而不是死等攒够 20ms。
-                // PC 端每 10ms 发一块，硬等 20ms 会让播放节奏和到达节奏错位，
-                // 表现就是周期性卡顿。只要有完整的一帧就立刻播出去。
-                if (avail >= BYTES_PER_FRAME) {
+                if (avail >= minChunk) {
                     val want = minOf(avail, chunk.size)
                     val n = ring.read(chunk, 0, want)
                     val aligned = (n / BYTES_PER_FRAME) * BYTES_PER_FRAME
@@ -236,25 +245,33 @@ class AudioService : Service() {
                         if (volumeScale != 1.0f) applyVolume(chunk, aligned)
                         track.write(chunk, 0, aligned)
                         emptyWriteCount = 0
-                        latencyMs = ring.available / BYTES_PER_MS
+
+                        // 延迟 = ring 里还没被取走的积压 + 系统音频管线的固定延迟。
+                        //
+                        // 为什么不用 AudioTimestamp 相减：实测 framePosition 的计数起点
+                        // 和我们的 framesWritten 对不上（差值约 2.6 秒），相减得到的
+                        // 「未播帧数」毫无意义，会被 coerce 成 0 或离谱的大数。
+                        //
+                        // SYSTEM_LATENCY_MS 来自 dumpsys media.audio_flinger 实测：
+                        // FastMixer 的 mixPeriod=4ms、latency=21ms，加上 HAL 缓冲，
+                        // 这条 fast path 的固定开销就是 21ms 左右。
+                        latencyMs = ring.available / BYTES_PER_MS + SYSTEM_LATENCY_MS
                         continue
                     }
                 }
 
-                // 真的一点数据都没有了。
-                // 先短暂让出 CPU 等下一块到达，不要立刻写静音 ——
-                // 立刻补静音会把音频切成「有声 + 无声」交替，听感就是卡顿。
+                // 数据不足 5ms：短暂让出 CPU 等下一块到达。
+                // 关键是不能立刻写静音 —— 那会把音频切成「有声 + 无声」交替。
                 if (emptyWriteCount < MAX_WAIT_LOOPS) {
                     emptyWriteCount++
-                    Thread.sleep(2)
+                    Thread.sleep(1)
                     continue
                 }
 
-                // 连续约 100ms 没有任何数据：判定为断流。
+                // 连续约 50ms 没有任何可用数据：判定为断流。
                 // 写静音维持 AudioTrack FIFO，避免 underrun 爆音。
                 track.write(silence, 0, silence.size)
                 emptyWriteCount++
-                if (emptyWriteCount >= MAX_WAIT_LOOPS + 5) latencyMs = 0
             }
         } catch (e: Exception) {
             Log.e(TAG, "playLoop error", e)
