@@ -42,6 +42,15 @@ class AudioService : Service() {
         // 每轮 Thread.sleep(2)，50 轮约 100ms。超过就判定为真的断流。
         const val MAX_WAIT_LOOPS = 50
 
+        // 抖动缓冲水位（毫秒）。
+        // 电脑声卡时钟和手机 DAC 时钟差约 0.02~0.05%，数据会慢慢灌满缓冲。
+        // 超过 HIGH_WATER 时逐帧丢弃（4 字节 = 20.8µs，听不出）抵消漂移，
+        // 避免缓冲满了之后 PcmRing 一次丢一大段造成可闻的「卡」。
+        const val TARGET_RING_MS = 20
+        const val HIGH_WATER_MS = 35
+        // 缓冲容量放宽到 100ms，给网络抖动留余量
+        const val RING_CAPACITY_MS = 100
+
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
 
@@ -55,6 +64,8 @@ class AudioService : Service() {
             private set
         @Volatile var underruns = 0L
             private set
+        @Volatile var driftDrops = 0L
+            private set
         @Volatile var volumeScale = 1.0f
             private set
     }
@@ -67,7 +78,8 @@ class AudioService : Service() {
     // 延迟回传线程：每秒把手机端播放缓冲延迟发给电脑端
     private var reportThread: Thread? = null
 
-    private val ring by lazy { PcmRing(BYTES_PER_MS * 60) }
+    private val ring by lazy { PcmRing(BYTES_PER_MS * RING_CAPACITY_MS) }
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var playThread: Thread? = null
     private var netThread: Thread? = null
     // 跨 WebSocket 帧的残留字节，保证 4 字节帧对齐
@@ -169,6 +181,22 @@ class AudioService : Service() {
             setReferenceCounted(false)
             acquire(24 * 60 * 60 * 1000L)  // 最长 24 小时
         }
+
+        // 持有 WiFi 锁，防止系统省电策略导致 WiFi 数据突发/延迟。
+        // Android 10+ 用 LOW_LATENCY 模式（专为实时音频/游戏设计），旧版本回退 HIGH_PERF。
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE)
+                as android.net.wifi.WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else
+                @Suppress("DEPRECATION")
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(mode, "PhoneSpeaker::Wifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {}
     }
 
     private fun playLoop() {
@@ -233,9 +261,20 @@ class AudioService : Service() {
         // 这是从「写入 AudioTrack」到「喇叭出声」不可避免的开销。
         val SYSTEM_LATENCY_MS = 21
 
+        val highWaterBytes = BYTES_PER_MS * HIGH_WATER_MS
+
         try {
             while (playing.get()) {
-                val avail = ring.available
+                var avail = ring.available
+
+                // 缓冲水位控制：缓冲超过高水位说明电脑时钟比手机快，
+                // 每次只丢 1 帧（4 字节 = 20.8µs，听不出），逐步把水位拉回 20ms。
+                // 绝不能等缓冲满了让 PcmRing 一次丢一大段 —— 那是可闻的「卡」。
+                if (avail > highWaterBytes) {
+                    ring.dropOldest(BYTES_PER_FRAME)
+                    driftDrops++
+                    avail = ring.available
+                }
 
                 if (avail >= minChunk) {
                     val want = minOf(avail, chunk.size)
@@ -341,7 +380,6 @@ class AudioService : Service() {
 
                         ring.write(combined, 0, usable)
                         bytesReceived.addAndGet(usable.toLong())
-                        latencyMs = ring.available / BYTES_PER_MS
                     }
 
                     override fun onMessage(ws: WebSocket, text: String) {
@@ -395,6 +433,8 @@ class AudioService : Service() {
         ring.clear()
         try { wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null
+        try { wifiLock?.release() } catch (_: Exception) {}
+        wifiLock = null
         try { playThread?.join(1000) } catch (_: Exception) {}
         try { netThread?.join(1000) } catch (_: Exception) {}
         stopForeground(true)
@@ -501,4 +541,14 @@ class PcmRing(private val capacity: Int) {
     }
 
     fun clear() = synchronized(lock) { readPos = 0; writePos = 0; count = 0 }
+
+    /** 丢弃最旧的 n 字节，用于抵消时钟漂移。 */
+    fun dropOldest(n: Int) {
+        if (n <= 0) return
+        synchronized(lock) {
+            val d = minOf(n, count)
+            readPos = (readPos + d) % capacity
+            count -= d
+        }
+    }
 }

@@ -338,18 +338,9 @@ internal sealed class AudioServer : IDisposable
         const int PollMs = 2;
         const int MaxSendMs = 40;
         const int MaxBufferMs = 50;
-        const int IdleGraceMs = 100;
-        // 静音超过这么久就彻底停发。手机端 ring 空了会自己写本地静音，
-        // 服务端一直灌静音包只会白占上行带宽（实测能跑到 20 Mbps）。
-        const int IdleStopMs = 500;
 
         var pending = new byte[AudioPipeline.BytesPerMs * MaxSendMs];
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        long lastRealMs = 0;
         bool wasEmpty = true;
-        // 已经补出去的静音时长。用来把补包限制在"实时速度"，
-        // 绝不允许超前于真实经过的时间。
-        long silenceSentMs = 0;
 
         try { _ = TimeBeginPeriod(1); } catch { }
 
@@ -369,9 +360,6 @@ internal sealed class AudioServer : IDisposable
                 {
                     _audio.Ring.Clear();
                     wasEmpty = false;
-                    clock.Restart();
-                    lastRealMs = 0;
-                    silenceSentMs = 0;
                 }
 
                 int avail = _audio.Ring.Available;
@@ -384,46 +372,22 @@ internal sealed class AudioServer : IDisposable
                     got = got / AudioPipeline.BytesPerFrame * AudioPipeline.BytesPerFrame;
                     if (got <= 0) { Thread.Sleep(PollMs); continue; }
                     payload = got == pending.Length ? pending : pending[..got];
-                    lastRealMs = clock.ElapsedMilliseconds;
-                    // 有真实音频了，静音补发计数归零
-                    silenceSentMs = 0;
                 }
                 else
                 {
-                    long sinceLast = clock.ElapsedMilliseconds - lastRealMs;
-                    if (sinceLast < IdleGraceMs)
-                    {
-                        // 事件驱动：等新数据到来，而不是每 2ms 醒来空转。
-                        // 超时取 IdleGraceMs 剩余量，保证静音判定不会推迟。
-                        _audio.Ring.WaitForData((int)Math.Max(1, IdleGraceMs - sinceLast));
-                        continue;
-                    }
-
-                    // 静音太久：直接停发，让手机端自己静音。
-                    // 手机 AudioService 的 playLoop 在 ring 空时会写本地静音，
-                    // 所以停发不会导致爆音，也不会断连。
-                    if (sinceLast > IdleStopMs)
-                    {
-                        // 长时间静音，阻塞等待新音频，彻底不占 CPU
-                        _audio.Ring.WaitForData(1000);
-                        continue;
-                    }
-
-                    // 补静音只能补"欠下的"时长，不能超前。
-                    // 欠账 = 真实经过时间 - 已补静音时长，最多补 MaxSendMs。
-                    long owed = sinceLast - silenceSentMs;
-                    if (owed < 1) { Thread.Sleep(PollMs); continue; }
-
-                    int fillMs = (int)Math.Min(MaxSendMs, owed);
-                    int fillBytes = fillMs * AudioPipeline.BytesPerMs;
-                    if (fillBytes > pending.Length) fillBytes = pending.Length;
-                    fillBytes = fillBytes / AudioPipeline.BytesPerFrame * AudioPipeline.BytesPerFrame;
-                    if (fillBytes <= 0) { Thread.Sleep(PollMs); continue; }
-
-                    Array.Clear(pending, 0, fillBytes);
-                    payload = fillBytes == pending.Length ? pending : pending[..fillBytes];
-                    silenceSentMs += fillMs;
-                    Interlocked.Increment(ref SilenceFills);
+                    // 没有真实音频可发 —— 什么都不发。
+                    //
+                    // 以前这里会补静音包，本意是防止手机端 ring 空掉。
+                    // 但手机 AudioService 的 playLoop 在 ring 空时本来就会
+                    // 写本地静音，服务端补包是多余的。而且补包按实时速度
+                    // 灌，暂停/拖动进度条时会把手机缓冲灌满（实测水位
+                    // 10ms 一下冲到 79ms），满了之后 PcmRing 丢最旧数据，
+                    // 丢掉的是接下来要播的真实音频 —— 听感就是「卡」。
+                    //
+                    // 直接停发：手机本地静音，恢复时 ring 是空的，收到的第一块
+                    // 音频立刻播出去，延迟最低，也不会有积压要追。
+                    _audio.Ring.WaitForData(100);
+                    continue;
                 }
 
                 int availMs = _audio.Ring.Available / AudioPipeline.BytesPerMs;
