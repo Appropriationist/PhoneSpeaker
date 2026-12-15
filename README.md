@@ -8,8 +8,8 @@
 
 | 平台 | 文件 | 大小 |
 |---|---|---|
-| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.4/PhoneSpeaker.exe) | 0.96 MB |
-| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.4/PhoneSpeaker.apk) | 4.89 MB |
+| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.5/PhoneSpeaker.exe) | 1.26 MB |
+| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.5/PhoneSpeaker.apk) | 4.89 MB |
 
 > 两个都要下载。电脑装 exe，手机装 apk。
 

@@ -15,7 +15,7 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>CA1416;CS0414;WFAC010</NoWarn>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.2.4</Version>
+    <Version>1.2.5</Version>
     <Product>鎵嬫満闊冲搷</Product>
     <FileDescription>鎶婃墜鏈哄彉鎴愮數鑴戠殑闊冲搷</FileDescription>
     <Copyright>PhoneSpeaker</Copyright>
