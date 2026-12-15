@@ -39,7 +39,7 @@ internal sealed class AudioServer : IDisposable
     public int Port => _port;
     public int ClientCount => _clients.Count;
     public long TotalSent;
-    public bool IsFlowing => Interlocked.Read(ref _packetsRecent) > 10;
+    public bool IsFlowing => !_muted && Interlocked.Read(ref _packetsRecent) > 10;
 
     // 手机端回传的播放缓冲延迟（毫秒），这才是真正的端到端延迟
     private volatile int _phoneLatencyMs;
@@ -103,6 +103,11 @@ internal sealed class AudioServer : IDisposable
     public void SetMuted(bool m)
     {
         _muted = m;
+        // 「关闭手机输出」要真的停流，不能只把手机端增益调成 0。
+        // 以前 SetMuted 只发一条 gain=0，PCM 照发，实测 muted=true 时
+        // 仍以 1.52 Mbps 上传。现在在发送循环里直接跳过发送，
+        // 同时把环形缓冲清掉，避免一重新打开就播积压的旧数据。
+        if (m) _audio.Ring.Clear();
         UpdateGain();
     }
 
@@ -348,7 +353,7 @@ internal sealed class AudioServer : IDisposable
         {
             while (!_cts.IsCancellationRequested)
             {
-                if (_clients.IsEmpty)
+                if (_clients.IsEmpty || _muted)
                 {
                     wasEmpty = true;
                     _audio.Ring.Clear();

@@ -38,6 +38,8 @@ internal sealed class MainForm : Form
 
     private long _lastCaptured;
     private double _kbps;
+    private long _lastSent;
+    private double _sentKbps;
     private long _lastLinkProbeMs;
     private string _cachedLinkText = "—";
     private Color _cachedLinkColor = Color.FromArgb(125, 135, 152);
@@ -317,7 +319,15 @@ internal sealed class MainForm : Form
         // 导致速率显示错乱、电平表乱跳。
         _kbps = (now - _lastCaptured) * 2.0 / 1024.0;
         _lastCaptured = now;
-        _lblRate.Text = _kbps > 1 ? $"{_kbps:F0} KB/s" : "idle";
+
+        // 「传输速率」显示的是真实发送出去的字节（TotalSent），
+        // 不是电脑采集了多少。手机输出关闭时不发数据，这里就显示 idle，
+        // 不会出现「已经关闭还在跑 188 KB/s」的误导。
+        long sent = Interlocked.Read(ref _server.TotalSent);
+        _sentKbps = (sent - _lastSent) * 2.0 / 1024.0;
+        _lastSent = sent;
+        _lblRate.Text = _sentKbps > 1 ? $"{_sentKbps:F0} KB/s" : "idle";
+        _kbps = _sentKbps;
 
         // 优先显示手机回传的真实端到端延迟
         var phoneLat = _server.PhoneLatencyMs;
