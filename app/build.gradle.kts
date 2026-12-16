@@ -6,13 +6,27 @@ plugins {
 android {
     namespace = "com.phonespeaker.app"
     compileSdk = 34
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.phonespeaker.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.2.5"
+        versionCode = 9
+        versionName = "1.2.6"
+
+        // 只有这些 ABI 有预编译的 libopus.a；-Pabi=x86_64 用于模拟器验证
+        val abiOverride = (project.findProperty("abi") as String?)?.split(",")
+        ndk {
+            abiFilters += abiOverride ?: listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {

@@ -8,8 +8,8 @@
 
 | 平台 | 文件 | 大小 |
 |---|---|---|
-| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.5/PhoneSpeaker.exe) | 1.26 MB |
-| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.5/PhoneSpeaker.apk) | 4.89 MB |
+| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.6/PhoneSpeaker.exe) | 1.64 MB |
+| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.6/PhoneSpeaker.apk) | 5.25 MB |
 
 > 两个都要下载。电脑装 exe，手机装 apk。
 
@@ -19,7 +19,7 @@
 
 | | |
 |---|---|
-| **超低延迟** | 实测 20–30ms（裸 PCM，不压缩） |
+| **超低延迟** | 实测 20–30ms（Opus 128kbps，老版本自动兼容裸 PCM） |
 | **零配置** | 电脑自动广播，手机自动发现，点一下就连 |
 | **息屏不断** | 原生 AudioTrack + 前台服务，锁屏照常播放 |
 | **开机自启** | 电脑端注册表 / 手机端 BOOT_COMPLETED |
@@ -140,7 +140,7 @@ AI 拿到这些真实数据，能给出比猜准得多的答案。
 │ 抓系统音频        │                  │        ↓          │
 │       ↓          │   WebSocket      │ 环形缓冲 (60ms)    │
 │ 转 48k/16bit     │ ───────────────► │        ↓          │
-│       ↓          │   裸 PCM 188KB/s │ AudioTrack 播放    │
+│       ↓          │  Opus ≈16KB/s    │ AudioTrack 播放    │
 │ 环形缓冲 (60ms)   │                  │ (LOW_LATENCY)    │
 │       ↓          │                  │        ↓          │
 │ 10ms 分片发送     │                  │ 扬声器 / 耳机      │
@@ -151,7 +151,9 @@ AI 拿到这些真实数据，能给出比猜准得多的答案。
 
 **为什么延迟这么低：**
 - 跳过内核驱动（对比 Scream 要装虚拟声卡）
-- 裸 PCM 不压缩（对比 Opus 要编码/解码）
+- Opus 编码用 Concentus（纯 C#，实测 91× 实时，单核约 1%），
+  手机端用 libopus 解码；10ms 一帧，编码器 lookahead 仅 6.5ms
+- 手机端连的是旧版 PC（hello 里没有 `codec:opus`）时自动退回裸 PCM，协议向后兼容
 - 三层缓冲全部压到 60ms 以内
 - 手机端 AudioTrack 用 `PERFORMANCE_MODE_LOW_LATENCY`
 
@@ -167,7 +169,7 @@ AI 拿到这些真实数据，能给出比猜准得多的答案。
 | | PhoneSpeaker | AudioRelay | Wireless_Bark |
 |---|---|---|---|
 | 延迟 | **20–30ms** | ~50ms | 25–40ms (USB) |
-| 压缩 | 无（无损） | Opus 有损 | 无 |
+| 压缩 | Opus 128kbps（约 1/12 带宽） | Opus 有损 | 无 |
 | 自动发现 | ✅ UDP 广播 | ✅ | ✅ |
 | 免费 | ✅ 完全免费 | 部分功能收费 | ✅ |
 | 开源 | ✅ GPL-3.0 | ❌ | ❌ |

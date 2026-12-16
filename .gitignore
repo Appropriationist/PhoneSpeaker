@@ -10,6 +10,7 @@ dist/
 
 # Android
 app/build/
+app/.cxx/
 .gradle/
 local.properties
 *.apk.bak

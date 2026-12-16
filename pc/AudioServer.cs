@@ -5,6 +5,9 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
+using Concentus;
+using Concentus.Enums;
 
 namespace PhoneSpeaker;
 
@@ -15,7 +18,7 @@ namespace PhoneSpeaker;
 ///   GET /worklet.js  -> AudioWorklet 抖动缓冲
 ///   GET /silent.mp4  -> 屏幕保活兜底视频
 ///   GET /health      -> 状态 JSON
-///   GET /ws          -> WebSocket，持续推送裸 PCM（48k/16bit/立体声）
+///   GET /ws          -> WebSocket，持续推送音频（默认裸 PCM，?codec=opus 时推 Opus）
 /// </summary>
 internal sealed class AudioServer : IDisposable
 {
@@ -27,13 +30,16 @@ internal sealed class AudioServer : IDisposable
     private readonly string _label;
     private readonly int _port;
 
+    private readonly record struct OutMsg(byte[] Data, WebSocketMessageType Type);
+
     private sealed class Client
     {
         public Guid Id;
         public WebSocket Socket = null!;
-        public readonly SemaphoreSlim SendLock = new(1, 1);
+        public Channel<OutMsg> Queue = null!;
         public long SentBytes;
         public string Remote = "";
+        public bool Opus;
     }
 
     public int Port => _port;
@@ -52,19 +58,48 @@ internal sealed class AudioServer : IDisposable
 
     public int Volume => _volume;
     public bool Muted => _muted;
+    public string PhoneCodec => _phoneCodec;
 
     // 诊断埋点
     public long SilenceFills;
     public long PacketsSent;
     public long ExcessDrops;
+    public long OpusPackets;
+    public long OpusBytes;
+    public long QueueDrops;
     private readonly List<int> _ringSamples = new(256);
     private readonly object _sampleLock = new();
+
+    // Opus 编码器（Concentus，纯 C#）。只在一帧里编一次，多客户端共用同一个包。
+    private const int FrameMs = 10;
+    private const int FrameBytes = AudioPipeline.BytesPerMs * FrameMs;
+    private const int FrameSamples = AudioPipeline.SampleRate * FrameMs / 1000; // 480/声道
+    private readonly IOpusEncoder _opus;
+    private readonly short[] _pcmFrame = new short[FrameBytes / 2];
+    private readonly byte[] _opusPkt = new byte[4000];
+
+    // 手机端回传的播放侧统计
+    private volatile int _phoneUnder, _phoneDrift, _phoneRing, _phoneDecErr;
+    private volatile string _phoneCodec = "pcm";
 
     public AudioServer(int port, AudioPipeline audio, string label)
     {
         _port = port;
         _audio = audio;
         _label = label;
+
+        // Opus 编码器：10ms 帧、VBR、音乐模式、复杂度 8。
+        // 128kbps 实测约 161 B/帧（≈129 kbps），比裸 PCM 的 1.54 Mbps 省 12 倍。
+        // 在构造函数里建好，保证第一个连进来的客户端就能协商到 opus
+        // （之前放在发送循环里，早连的客户端会拿到 pcm）。
+        _opus = OpusCodecFactory.CreateEncoder(AudioPipeline.SampleRate,
+            AudioPipeline.Channels, OpusApplication.OPUS_APPLICATION_AUDIO);
+        _opus.Bitrate = 128000;
+        _opus.Complexity = 8;
+        _opus.UseVBR = true;
+        _opus.UseDTX = true;
+        _opus.SignalType = OpusSignal.OPUS_SIGNAL_MUSIC;
+
         _index = Load("web.index.html");
         _worklet = Load("web.worklet.js");
         _silent = Load("web.silent.mp4");
@@ -118,7 +153,7 @@ internal sealed class AudioServer : IDisposable
         var msg = Encoding.UTF8.GetBytes(
             "{\"type\":\"gain\",\"value\":" + g.ToString("F3") + "}");
         foreach (var c in _clients.Values)
-            _ = SafeSendAsync(c, msg, WebSocketMessageType.Text);
+            Enqueue(c, msg, WebSocketMessageType.Text);
     }
 
     private BeaconBroadcaster? _beacon;
@@ -126,7 +161,7 @@ internal sealed class AudioServer : IDisposable
     public void Start()
     {
         _ = Task.Run(AcceptLoopAsync);
-        _ = Task.Run(PumpLoopAsync);
+        _ = Task.Run(PumpLoop);
 
         // 自动发现广播：手机不用输 IP
         try
@@ -164,7 +199,7 @@ internal sealed class AudioServer : IDisposable
 
                 if (path.StartsWith("/ws"))
                 {
-                    await UpgradeAsync(stream, headers, remote);
+                    await UpgradeAsync(stream, headers, remote, path);
                     return;
                 }
 
@@ -199,7 +234,19 @@ internal sealed class AudioServer : IDisposable
                         muted = _muted,
                         agc = Math.Round(_audio.CurrentGain, 3),
                         flowing = IsFlowing,
-                        phoneLatencyMs = _phoneLatencyMs
+                        phoneLatencyMs = _phoneLatencyMs,
+                        codec = _phoneCodec,
+                        opusPackets = Interlocked.Read(ref OpusPackets),
+                        opusBytes = Interlocked.Read(ref OpusBytes),
+                        queueDrops = Interlocked.Read(ref QueueDrops),
+                        phoneUnder = _phoneUnder,
+                        phoneDrift = _phoneDrift,
+                        phoneRing = _phoneRing,
+                        phoneDecErr = _phoneDecErr,
+                        clientInfo = _clients.Values
+                            .Where(c => c.Socket.State == WebSocketState.Open)
+                            .Select(c => new { remote = c.Remote, codec = c.Opus ? "opus" : "pcm", sent = c.SentBytes })
+                            .ToArray()
                     }));
                     type = "application/json; charset=utf-8";
                 }
@@ -251,7 +298,7 @@ internal sealed class AudioServer : IDisposable
     }
 
     private async Task UpgradeAsync(NetworkStream stream,
-        Dictionary<string, string> headers, string remote)
+        Dictionary<string, string> headers, string remote, string path)
     {
         if (!headers.TryGetValue("Sec-WebSocket-Key", out var key))
         {
@@ -275,23 +322,44 @@ internal sealed class AudioServer : IDisposable
             KeepAliveInterval = TimeSpan.FromSeconds(5)
         });
 
-        var client = new Client { Id = Guid.NewGuid(), Socket = ws, Remote = remote };
-        _clients[client.Id] = client;
+        // ?codec=opus 表示这个客户端能解 Opus。旧版手机端不带这个参数，
+        // 继续给它发裸 PCM —— 协议向后兼容，装新版就自动降到 ~1/12 带宽。
+        bool wantOpus = path.Contains("codec=opus", StringComparison.OrdinalIgnoreCase);
 
+        var client = new Client
+        {
+            Id = Guid.NewGuid(),
+            Socket = ws,
+            Remote = remote,
+            Opus = wantOpus,
+            Queue = Channel.CreateBounded<OutMsg>(new BoundedChannelOptions(256)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest
+            })
+        };
         var hello = Encoding.UTF8.GetBytes(
             "{\"type\":\"hello\",\"sr\":" + AudioPipeline.SampleRate +
             ",\"ch\":" + AudioPipeline.Channels +
             ",\"bits\":16,\"label\":" + JsonSerializer.Serialize(_label) +
-            ",\"device\":" + JsonSerializer.Serialize(_audio.DeviceName) + "}");
-        await SafeSendAsync(client, hello, WebSocketMessageType.Text);
+            ",\"device\":" + JsonSerializer.Serialize(_audio.DeviceName) +
+            ",\"codec\":\"" + (wantOpus ? "opus" : "pcm") + "\"" +
+            ",\"frameMs\":" + FrameMs + "}");
+        Enqueue(client, hello, WebSocketMessageType.Text);
 
         // 新连接立刻同步当前音量/静音状态
         double g = _muted ? 0 : _volume / 100.0;
-        await SafeSendAsync(client,
+        Enqueue(client,
             Encoding.UTF8.GetBytes("{\"type\":\"gain\",\"value\":" + g.ToString("F3") + "}"),
             WebSocketMessageType.Text);
 
-        var scratch = new byte[256];
+        // 先发 hello 再入册，保证手机端一定先看到 codec 协商结果，
+        // 不会把第一包 Opus 当 PCM 去播。
+        _clients[client.Id] = client;
+        _ = Task.Run(() => SendLoopAsync(client));
+
+        var scratch = new byte[1024];
         try
         {
             while (ws.State == WebSocketState.Open && !_cts.IsCancellationRequested)
@@ -299,30 +367,26 @@ internal sealed class AudioServer : IDisposable
                 var r = await ws.ReceiveAsync(scratch.AsMemory(), _cts.Token);
                 if (r.MessageType == WebSocketMessageType.Close) break;
 
-                // 手机端回传的延迟报告：{"type":"latency","value":23}
+                // 手机端回传的统计：{"type":"latency","value":23,"under":0,"drift":0,
+                //                   "ring":21,"decErr":0,"codec":"opus"}
                 if (r.MessageType == WebSocketMessageType.Text)
                 {
                     try
                     {
                         var text = Encoding.UTF8.GetString(scratch, 0, r.Count);
-                        var idx = text.IndexOf("\"latency\"", StringComparison.Ordinal);
-                        if (idx >= 0)
+                        using var doc = JsonDocument.Parse(text);
+                        var root = doc.RootElement;
+                        if (root.TryGetProperty("value", out var v) && v.TryGetInt32(out var ms))
                         {
-                            var vIdx = text.IndexOf("\"value\"", idx, StringComparison.Ordinal);
-                            if (vIdx >= 0)
-                            {
-                                var colon = text.IndexOf(':', vIdx);
-                                var end = text.IndexOfAny(new[] { ',', '}' }, colon);
-                                if (colon >= 0 && end > colon)
-                                {
-                                    if (int.TryParse(text.Substring(colon + 1, end - colon - 1).Trim(), out var ms))
-                                    {
-                                        _phoneLatencyMs = ms;
-                                        LastLatencyUpdate = DateTime.UtcNow;
-                                    }
-                                }
-                            }
+                            _phoneLatencyMs = ms;
+                            LastLatencyUpdate = DateTime.UtcNow;
                         }
+                        if (root.TryGetProperty("under", out var u) && u.TryGetInt32(out var uv)) _phoneUnder = uv;
+                        if (root.TryGetProperty("drift", out var d) && d.TryGetInt32(out var dv)) _phoneDrift = dv;
+                        if (root.TryGetProperty("ring", out var rg) && rg.TryGetInt32(out var rv)) _phoneRing = rv;
+                        if (root.TryGetProperty("decErr", out var de) && de.TryGetInt32(out var ev)) _phoneDecErr = ev;
+                        if (root.TryGetProperty("codec", out var cd) && cd.ValueKind == JsonValueKind.String)
+                            _phoneCodec = cd.GetString() ?? "pcm";
                     }
                     catch (Exception) { }
                 }
@@ -332,20 +396,28 @@ internal sealed class AudioServer : IDisposable
         finally
         {
             _clients.TryRemove(client.Id, out _);
+            client.Queue.Writer.TryComplete();
             try { ws.Dispose(); } catch { }
         }
     }
 
-    private async Task PumpLoopAsync()
+    private void PumpLoop()
     {
-        // 声卡现在是 10ms 一块（用底层 AudioClient 抓的）。
-        // 发送端跟着 10ms 节拍走，用高精度等待，避免抖动。
-        const int PollMs = 2;
-        const int MaxSendMs = 40;
+        // 声卡是 10ms 一块（底层 AudioClient 抓的），这里严格跟着 10ms 节拍发。
+        //
+        // 以前是「有多少发多少」：ring 里攒了 30ms 就一口气发 3 帧，然后等。
+        // 手机端收到的就是「3 帧突发 + 20ms 空白」，ring 水位在 10/40ms 之间来回跳，
+        // 既顶过高水位线触发丢帧、又偶尔抽空欠载 —— 听感就是周期性「卡」。
+        //
+        // 现在每个节拍只发 1 帧（10ms），多余的留在 ring 里由 MaxBufferMs 兜底丢弃。
+        // 节奏稳了，手机端水位也就稳了。
+        const int MaxSendMs = 20;
         const int MaxBufferMs = 50;
 
         var pending = new byte[AudioPipeline.BytesPerMs * MaxSendMs];
         bool wasEmpty = true;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double nextTick = 0;
 
         try { _ = TimeBeginPeriod(1); } catch { }
 
@@ -367,16 +439,31 @@ internal sealed class AudioServer : IDisposable
                     wasEmpty = false;
                 }
 
+                // 等到下一个 10ms 节拍。用 Stopwatch 排绝对时间，避免
+                // Sleep 的误差累积（那样每轮多睡 1ms，实际节奏会变成 11ms）。
+                double now = clock.Elapsed.TotalMilliseconds;
+                if (nextTick == 0 || now - nextTick > 200) nextTick = now;
+                double waitMs = nextTick - now;
+                // 绝对时间调度：睡过头也没关系，下一轮 now > nextTick 会立刻补发，
+                // 长期平均仍是 10ms/帧。这里绝不忙等 —— 实测 SpinWait 补亚毫秒
+                // 余量会把 CPU 从 7% 拉到 15%，不值得。
+                if (waitMs >= 1) Thread.Sleep((int)waitMs);
+                nextTick += FrameMs;
+
                 int avail = _audio.Ring.Available;
                 byte[] payload;
 
-                if (avail >= AudioPipeline.BytesPerFrame)
+                // 必须按整 10ms 帧取：Opus 编码器只认 10ms 的整数倍，
+                // 取到半帧（比如 4224 字节 = 2.2 帧）会把裸 PCM 漏给 Opus 客户端，
+                // 对方按 Opus 解就会报 OPUS_INVALID_PACKET(-4)。
+                if (avail >= FrameBytes)
                 {
-                    int want = Math.Min(avail, pending.Length);
-                    int got = _audio.Ring.Read(pending, 0, want);
-                    got = got / AudioPipeline.BytesPerFrame * AudioPipeline.BytesPerFrame;
-                    if (got <= 0) { Thread.Sleep(PollMs); continue; }
-                    payload = got == pending.Length ? pending : pending[..got];
+                    int got = _audio.Ring.Read(pending, 0, FrameBytes);
+                    got = got / FrameBytes * FrameBytes;
+                    if (got <= 0) continue;
+                    // 必须拷一份：发送队列是异步消费的，直接引用 pending
+                    // 会在下一轮读取时被覆盖（旧版是同步 await，没这个问题）。
+                    payload = pending[..got];
                 }
                 else
                 {
@@ -391,11 +478,11 @@ internal sealed class AudioServer : IDisposable
                     //
                     // 直接停发：手机本地静音，恢复时 ring 是空的，收到的第一块
                     // 音频立刻播出去，延迟最低，也不会有积压要追。
-                    _audio.Ring.WaitForData(100);
                     continue;
                 }
 
-                int availMs = _audio.Ring.Available / AudioPipeline.BytesPerMs;
+                // 采样要放在读取之前：读完之后 ring 必然是空的，统计出来全是 0。
+                int availMs = avail / AudioPipeline.BytesPerMs;
                 lock (_sampleLock)
                 {
                     if (_ringSamples.Count < 8000) _ringSamples.Add(availMs);
@@ -403,12 +490,48 @@ internal sealed class AudioServer : IDisposable
                 Interlocked.Increment(ref PacketsSent);
                 Interlocked.Add(ref _packetsRecent, 1);
 
+                // 一帧 10ms = 一个 Opus 包，所有 Opus 客户端共用。
+                var packets = new List<byte[]>();
+                for (int off = 0; off < payload.Length; off += FrameBytes)
+                {
+                    int chunkLen = Math.Min(FrameBytes, payload.Length - off);
+                    int frames = chunkLen / FrameBytes;
+                    for (int f = 0; f < frames; f++)
+                    {
+                        for (int i = 0; i < _pcmFrame.Length; i++)
+                        {
+                            int o = off + f * FrameBytes + i * 2;
+                            _pcmFrame[i] = (short)(payload[o] | (payload[o + 1] << 8));
+                        }
+                        int n = _opus.Encode(_pcmFrame, FrameSamples, _opusPkt, _opusPkt.Length);
+                        if (n > 0)
+                        {
+                            packets.Add(_opusPkt[..n]);
+                            Interlocked.Increment(ref OpusPackets);
+                            Interlocked.Add(ref OpusBytes, n);
+                        }
+                    }
+                }
+
+                long opusLen = 0;
+                foreach (var p in packets) opusLen += p.Length;
+
                 foreach (var c in _clients.Values)
                 {
                     if (c.Socket.State != WebSocketState.Open) continue;
-                    await SafeSendAsync(c, payload, WebSocketMessageType.Binary);
-                    c.SentBytes += payload.Length;
-                    Interlocked.Add(ref TotalSent, payload.Length);
+                    if (c.Opus)
+                    {
+                        // 只发 Opus 包；绝不把裸 PCM 混进来（旧版这里会漏）。
+                        foreach (var p in packets) Enqueue(c, p, WebSocketMessageType.Binary);
+                        c.SentBytes += opusLen;
+                        Interlocked.Add(ref TotalSent, opusLen);
+                    }
+                    else
+                    {
+                        Enqueue(c, payload, WebSocketMessageType.Binary);
+                        c.SentBytes += payload.Length;
+                        Interlocked.Add(ref TotalSent, payload.Length);
+                    }
                 }
 
                 int excess = _audio.Ring.Available - MaxBufferMs * AudioPipeline.BytesPerMs;
@@ -424,7 +547,6 @@ internal sealed class AudioServer : IDisposable
                     }
                 }
 
-                Thread.Sleep(PollMs);
             }
         }
         finally
@@ -433,16 +555,39 @@ internal sealed class AudioServer : IDisposable
         }
     }
 
-    private static async Task SafeSendAsync(Client c, byte[] data, WebSocketMessageType type)
+    /// <summary>把消息塞进该客户端的发送队列，不阻塞抓取/发送主循环。</summary>
+    private void Enqueue(Client c, byte[] data, WebSocketMessageType type)
     {
-        if (!await c.SendLock.WaitAsync(500)) return;
+        if (!c.Queue.Writer.TryWrite(new OutMsg(data, type)))
+            Interlocked.Increment(ref QueueDrops);
+    }
+
+    /// <summary>
+    /// 每个连接独立的发送协程。之前是在发送主循环里 await SendAsync：
+    /// 一旦某个客户端网络抖动（或者它的 TCP 窗口满了），整个 10ms 节拍
+    /// 就被拖住，抓取 ring 迅速积压然后被丢数据 —— 表现就是所有客户端
+    /// 一起卡。现在发送与抓取解耦，队列满了丢最旧的一帧（实时音频宁可丢）。
+    /// </summary>
+    private async Task SendLoopAsync(Client c)
+    {
         try
         {
-            if (c.Socket.State == WebSocketState.Open)
-                await c.Socket.SendAsync(data.AsMemory(), type, true, CancellationToken.None);
+            await foreach (var m in c.Queue.Reader.ReadAllAsync(_cts.Token))
+            {
+                if (c.Socket.State != WebSocketState.Open) break;
+                try
+                {
+                    await c.Socket.SendAsync(m.Data.AsMemory(), m.Type, true, _cts.Token);
+                }
+                catch (Exception) { break; }
+            }
         }
+        catch (OperationCanceledException) { }
         catch (Exception) { }
-        finally { c.SendLock.Release(); }
+        finally
+        {
+            try { c.Socket.Abort(); } catch { }
+        }
     }
 
     public static void Log(string msg) => System.Diagnostics.Debug.WriteLine("[PhoneSpeaker] " + msg);

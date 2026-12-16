@@ -64,7 +64,13 @@ class AudioService : Service() {
             private set
         @Volatile var underruns = 0L
             private set
+        @Volatile var disconnects = 0L
+            private set
         @Volatile var driftDrops = 0L
+            private set
+        @Volatile var decodeErrors = 0L
+            private set
+        @Volatile var codec = "pcm"
             private set
         @Volatile var volumeScale = 1.0f
             private set
@@ -84,6 +90,10 @@ class AudioService : Service() {
     private var netThread: Thread? = null
     // 跨 WebSocket 帧的残留字节，保证 4 字节帧对齐
     @Volatile private var pendingTail: ByteArray = ByteArray(0)
+
+    // Opus 解码器（hello 里协商到 opus 才创建）
+    @Volatile private var opusHandle = 0L
+    private val opusOut = ByteArray(BYTES_PER_MS * 120)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -150,7 +160,10 @@ class AudioService : Service() {
                     val ms = latencyMs
                     // 同时上报手机自己的网络类型，让电脑端显示真实链路
                     val net = networkType()
-                    val json = "{\"type\":\"latency\",\"value\":$ms,\"net\":\"$net\"}"
+                    val json = "{\"type\":\"latency\",\"value\":$ms,\"net\":\"$net\"," +
+                            "\"under\":$underruns,\"drift\":$driftDrops," +
+                            "\"ring\":${ring.available / BYTES_PER_MS}," +
+                            "\"decErr\":$decodeErrors,\"codec\":\"$codec\"}"
                     ws.send(json)
                 }
             } catch (_: Exception) {}
@@ -249,6 +262,7 @@ class AudioService : Service() {
         val chunk = ByteArray(BYTES_PER_MS * 20)   // 单次最多写 20ms
         val silence = ByteArray(chunk.size)
         var emptyWriteCount = 0
+        var starving = false
 
         // 每次至少攒够 5ms 再写，而不是一帧一帧挤。
         // PC 端 10ms 一块，5ms 的门槛能保证：
@@ -284,6 +298,7 @@ class AudioService : Service() {
                         if (volumeScale != 1.0f) applyVolume(chunk, aligned)
                         track.write(chunk, 0, aligned)
                         emptyWriteCount = 0
+                        starving = false
 
                         // 延迟 = ring 里还没被取走的积压 + 系统音频管线的固定延迟。
                         //
@@ -309,6 +324,7 @@ class AudioService : Service() {
 
                 // 连续约 50ms 没有任何可用数据：判定为断流。
                 // 写静音维持 AudioTrack FIFO，避免 underrun 爆音。
+                if (!starving) { starving = true; underruns++ }
                 track.write(silence, 0, silence.size)
                 emptyWriteCount++
             }
@@ -335,6 +351,11 @@ class AudioService : Service() {
     }
 
     private fun connectLoop(url: String) {
+        // 协商 Opus：旧版 PC 不认识 codec 参数，仍会按 PCM 发（hello 里会写明），
+        // 这里只有收到 hello codec=opus 才会真的启用解码器。
+        val target = if (url.contains("codec=")) url
+                     else if (url.contains("?")) "$url&codec=opus"
+                     else "$url?codec=opus"
         val client = OkHttpClient.Builder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
@@ -342,8 +363,8 @@ class AudioService : Service() {
 
         while (isRunning) {
             try {
-                UpdateNotification("正在连接 $url")
-                val req = Request.Builder().url(url).build()
+                UpdateNotification("正在连接 $target")
+                val req = Request.Builder().url(target).build()
 
                 // 关键：用 latch 等待 onOpen 回来，避免重入建多个连接
                 val connectedLatch = java.util.concurrent.CountDownLatch(1)
@@ -360,6 +381,22 @@ class AudioService : Service() {
                     override fun onMessage(ws: WebSocket, bytes: ByteString) {
                         val data = bytes.toByteArray()
                         if (data.isEmpty()) return
+
+                        // Opus 帧：一包就是完整的一帧（10ms 左右），直接解。
+                        val h = opusHandle
+                        if (h != 0L) {
+                            val n = OpusDecoder.nativeDecode(h, data, data.size, opusOut)
+                            if (n <= 0) {
+                                decodeErrors++
+                                if (decodeErrors <= 5 || decodeErrors % 100 == 0L)
+                                    Log.w(TAG, "opus decode err=$n len=${data.size}")
+                                return
+                            }
+                            val bytesOut = n * BYTES_PER_FRAME
+                            ring.write(opusOut, 0, bytesOut)
+                            bytesReceived.addAndGet(bytesOut.toLong())
+                            return
+                        }
 
                         // 关键：16bit 立体声一帧 4 字节。若写入字节数不是 4 的倍数，
                         // 后续所有样本都会错位，听起来就是噪音/电音。
@@ -384,6 +421,23 @@ class AudioService : Service() {
 
                     override fun onMessage(ws: WebSocket, text: String) {
                         Log.i(TAG, "ws text: $text")
+                        if (text.contains("\"hello\"")) {
+                            if (text.contains("\"codec\":\"opus\"")) {
+                                if (opusHandle == 0L) {
+                                    opusHandle = OpusDecoder.nativeCreate(SAMPLE_RATE, CHANNELS)
+                                }
+                                codec = "opus"
+                                Log.i(TAG, "codec=opus handle=$opusHandle")
+                            } else {
+                                // 连到旧版 PC（只会发 PCM）：把解码器关掉，走原路径
+                                val h = opusHandle
+                                opusHandle = 0L
+                                if (h != 0L) try { OpusDecoder.nativeDestroy(h) } catch (_: Exception) {}
+                                codec = "pcm"
+                                Log.i(TAG, "codec=pcm (legacy server)")
+                            }
+                            return
+                        }
                         if (text.contains("\"gain\"")) {
                             val m = Regex("\"value\"\\s*:\\s*([0-9.]+)").find(text)
                             m?.let {
@@ -394,7 +448,7 @@ class AudioService : Service() {
 
                     override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                         connected = false
-                        underruns++
+                        disconnects++
                         Log.w(TAG, "ws failure: ${t.message}")
                         UpdateNotification("连接断开，重试中…")
                         connectedLatch.countDown()
@@ -430,6 +484,9 @@ class AudioService : Service() {
         try { webSocket?.close(1000, "stop") } catch (_: Exception) {}
         webSocket = null
         connected = false
+        val h = opusHandle
+        opusHandle = 0L
+        if (h != 0L) try { OpusDecoder.nativeDestroy(h) } catch (_: Exception) {}
         ring.clear()
         try { wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null

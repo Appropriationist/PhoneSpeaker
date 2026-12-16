@@ -23,7 +23,9 @@ internal static class Diagnostics
 
         // 系统
         sb.AppendLine($"- 电脑系统：{Environment.OSVersion.VersionString}");
-        sb.AppendLine($"- 软件版本：1.0.0");
+        var ver = typeof(Diagnostics).Assembly.GetName().Version;
+        sb.AppendLine($"- 软件版本：{ver?.ToString(3) ?? "?"}");
+        sb.AppendLine($"- 音频编码：{server.PhoneCodec}");
 
         // 网络
         var ips = LocalIPs();
@@ -46,6 +48,7 @@ internal static class Diagnostics
         var rs = server.RingStats();
         sb.AppendLine($"- 音频缓冲：中位 {rs.med} ms，p95 {rs.p95} ms");
         sb.AppendLine($"- 溢出次数：{audio.Overflows}");
+        sb.AppendLine($"- 发送队列丢弃：{server.QueueDrops}（持续增长说明网络送不出去）");
 
         // 时间
         sb.AppendLine($"- 当前时间：{now:yyyy-MM-dd HH:mm:ss}");

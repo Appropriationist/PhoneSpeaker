@@ -326,7 +326,12 @@ internal sealed class MainForm : Form
         long sent = Interlocked.Read(ref _server.TotalSent);
         _sentKbps = (sent - _lastSent) * 2.0 / 1024.0;
         _lastSent = sent;
-        _lblRate.Text = _sentKbps > 1 ? $"{_sentKbps:F0} KB/s" : "idle";
+        // Opus 协商成功后，同样听感下这里会从 ~188 KB/s 掉到 ~16 KB/s。
+        // 标出编码器，用户一眼能看出带宽是省下来的、不是音质被砍了。
+        var codec = _server.PhoneCodec;
+        _lblRate.Text = _sentKbps > 1
+            ? $"{_sentKbps:F0} KB/s" + (codec == "opus" ? " · Opus" : "")
+            : "idle";
         _kbps = _sentKbps;
 
         // 优先显示手机回传的真实端到端延迟
