@@ -33,7 +33,7 @@ internal sealed class BeaconBroadcaster : IDisposable
             // 关键：每个本地网卡单独建一个 socket 并绑定到该网卡的 IP，
             // 这样广播才会从正确的那块网卡发出去。
             // 否则 USB 网络共享模式下，广播可能从 WiFi 网卡发出，手机收不到。
-            var sockets = new List<(UdpClient udp, List<IPEndPoint> targets)>();
+            var sockets = new List<(UdpClient udp, List<IPEndPoint> targets, NetworkHelper.Link link)>();
 
             foreach (var link in NetworkHelper.Enumerate())
             {
@@ -54,7 +54,7 @@ internal sealed class BeaconBroadcaster : IDisposable
                     };
                     targets.AddRange(DirectedBroadcastsFrom(link.IPv4));
 
-                    sockets.Add((udp, targets));
+                    sockets.Add((udp, targets, link));
                 }
                 catch (Exception) { }
             }
@@ -69,17 +69,20 @@ internal sealed class BeaconBroadcaster : IDisposable
                 sockets.Add((udp, new List<IPEndPoint>
                 {
                     new(IPAddress.Broadcast, BeaconPort)
-                }));
+                }, null!));
             }
 
             _sockets = sockets;
 
             while (!_cts.IsCancellationRequested)
             {
-                var payload = BuildPayload();
-
-                foreach (var (udp, targets) in sockets)
+                // 每块网卡各自发自己的 IP 和类型。
+                // 以前所有网卡共用同一份「最佳 IP」的报文，USB 开启时
+                // WiFi 网卡发出去的广播也会写成 USB + 另一个网段的 IP，
+                // 手机端因此显示「USB」却连到了 WiFi 地址。
+                foreach (var (udp, targets, link) in sockets)
                 {
+                    var payload = BuildPayload(link);
                     foreach (var ep in targets)
                     {
                         try { await udp.SendAsync(payload, payload.Length, ep); } catch { }
@@ -93,21 +96,15 @@ internal sealed class BeaconBroadcaster : IDisposable
         catch (Exception) { }
     }
 
-    private List<(UdpClient udp, List<IPEndPoint> targets)>? _sockets;
+    private List<(UdpClient udp, List<IPEndPoint> targets, NetworkHelper.Link link)>? _sockets;
 
-    private byte[] BuildPayload()
+    private byte[] BuildPayload(NetworkHelper.Link? link)
     {
         var host = Dns.GetHostName();
-        var best = NetworkHelper.Enumerate()
-            .Where(l => l.IsUp && l.Kind != NetworkHelper.LinkKind.Virtual)
-            .ToList();
-
-        // 把最佳 IP 和类型一起广播出去：
-        //   手机端可以用它显示「USB 直连 / WiFi」
-        var kindLabel = best.Count > 0 ? NetworkHelper.KindLabel(best[0].Kind) : "";
-        var bestIp = best.Count > 0 ? best[0].IPv4 : "";
-
-        var text = $"{Magic}|{_tcpPort}|{host}|{Environment.OSVersion.Version}|{kindLabel}|{bestIp}";
+        // 这一份报文只描述发出它的那块网卡：IP 与类型必须配套。
+        var kindLabel = link != null ? NetworkHelper.KindLabel(link.Kind) : "";
+        var ip = link?.IPv4 ?? "";
+        var text = $"{Magic}|{_tcpPort}|{host}|{Environment.OSVersion.Version}|{kindLabel}|{ip}";
         return Encoding.UTF8.GetBytes(text);
     }
 
@@ -186,7 +183,7 @@ internal sealed class BeaconBroadcaster : IDisposable
         try { _udp?.Dispose(); } catch { }
         if (_sockets != null)
         {
-            foreach (var (udp, _) in _sockets)
+            foreach (var (udp, _, _) in _sockets)
             {
                 try { udp.Dispose(); } catch { }
             }

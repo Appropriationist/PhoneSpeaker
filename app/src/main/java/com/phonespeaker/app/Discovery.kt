@@ -36,7 +36,7 @@ object Discovery {
                 return "$name$tag\n$host:$port"
             }
 
-        /** 是否是 USB 连接（延迟更稳） */
+        /** 这个地址是否走 USB 通道（报文里 type 与 IP 配套，代表它所在的网卡） */
         val isUsb: Boolean get() = linkType.contains("USB")
     }
 
@@ -141,8 +141,13 @@ object Discovery {
     }
 
     private fun notifyListeners() {
-        val snapshot = synchronized(lock) { found.values.toList() }
+        val snapshot = sortedSnapshot()
         try { onFound?.invoke(snapshot) } catch (_: Exception) {}
+    }
+
+    /** USB 通道排最前，其余保持发现顺序；自动连接和「开始」按钮都用这个顺序。 */
+    private fun sortedSnapshot(): List<FoundPC> = synchronized(lock) {
+        found.values.sortedBy { if (it.isUsb) 0 else 1 }
     }
 
     /** 主动探测：向广播地址发一个空包，催促 PC 立即回广播 */
@@ -166,5 +171,5 @@ object Discovery {
         // 允许下次 start 重新绑定
     }
 
-    fun current(): List<FoundPC> = synchronized(lock) { found.values.toList() }
+    fun current(): List<FoundPC> = sortedSnapshot()
 }

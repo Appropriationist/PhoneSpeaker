@@ -129,7 +129,7 @@ internal sealed class MainForm : Form
         int y = 14;
         AddRow(pnl, "播放设备", _lblDevice, ref y, dim);
         AddRow(pnl, "手机连接", _lblClients, ref y, dim);
-        AddRow(pnl, "电脑网卡", _lblLink, ref y, dim);
+        AddRow(pnl, "当前链路", _lblLink, ref y, dim);
         AddRow(pnl, "传输速率", _lblRate, ref y, dim);
         AddRow(pnl, "端到端延迟", _lblBuf, ref y, dim);
 
@@ -262,29 +262,22 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 探测当前链路。遍历网卡开销较大，由 Tick 限流到每 3 秒一次。
-    /// 电脑网卡只描述电脑这一端的接口类型，不代表手机怎么连的。
+    /// 显示「音频实际走的那条链路」：来自在线 WebSocket 的本机端点地址，
+    /// 不是"看到一块 USB 网卡就算 USB 直连"。以前只要 USB 共享开着，
+    /// 即使手机还在走 WiFi，界面也会显示 USB 直连，属于误导。
+    /// 遍历网卡开销较大，由 Tick 限流到每 3 秒一次。
     /// </summary>
     private (string text, Color color) ProbeLinkTextCore()
     {
-        var usb = NetworkHelper.GetUsbTethering();
-        if (usb != null)
-            return ($"USB 直连 ({usb.IPv4})", Color.FromArgb(56, 224, 168));
-
-        var links = NetworkHelper.Enumerate()
-            .Where(l => l.IsUp && l.Kind != NetworkHelper.LinkKind.Virtual).ToList();
-        if (links.Count == 0)
-            return ("—", Color.FromArgb(125, 135, 152));
-
-        var l = links[0];
-        var label = l.Kind switch
+        var real = _server.LinkLabel;
+        if (!string.IsNullOrEmpty(real))
         {
-            NetworkHelper.LinkKind.Ethernet => "有线",
-            NetworkHelper.LinkKind.Wifi => "无线",
-            NetworkHelper.LinkKind.UsbTethering => "USB",
-            _ => "其他"
-        };
-        return ($"{label} ({l.IPv4})", Color.FromArgb(200, 210, 225));
+            var isUsb = real.StartsWith("USB", StringComparison.Ordinal);
+            // real 形如 "USB (192.168.104.10)" / "WiFi (192.168.5.5)"
+            return (isUsb ? "USB 直连 " + real[3..].TrimStart() : real,
+                    isUsb ? Color.FromArgb(56, 224, 168) : Color.FromArgb(200, 210, 225));
+        }
+        return ("未连接", Color.FromArgb(125, 135, 152));
     }
 
     private void ProbeLinkText()

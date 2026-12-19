@@ -53,6 +53,7 @@ class AudioService : Service() {
 
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
+        const val ACTION_RESTART = "restart"
 
         @Volatile var isRunning = false
             private set
@@ -108,6 +109,15 @@ class AudioService : Service() {
                 stopPlayback()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                val url = intent.getStringExtra("url") ?: ""
+                if (url.isNotEmpty() && url != serverUrl) {
+                    Log.i(TAG, "switch channel -> $url")
+                    stopPlayback()
+                    serverUrl = url
+                    startPlayback(url)
+                }
             }
             else -> {
                 val url = intent?.getStringExtra("url") ?: ""

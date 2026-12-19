@@ -131,6 +131,16 @@ internal static class NetworkHelper
         return links[0].IPv4;
     }
 
+    /// <summary>
+    /// 按本机端点地址找对应的网卡。音频连接实际落在哪块网卡上，
+    /// 才算真的走了哪条链路（不能只看 USB 网卡是否存在）。
+    /// </summary>
+    public static Link? FindByLocalIp(string ip)
+    {
+        if (string.IsNullOrEmpty(ip)) return null;
+        return Enumerate().FirstOrDefault(l => l.IPv4 == ip);
+    }
+
     public static string KindLabel(LinkKind k) => k switch
     {
         LinkKind.UsbTethering => "USB",

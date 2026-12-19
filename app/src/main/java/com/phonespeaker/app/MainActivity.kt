@@ -55,12 +55,15 @@ class MainActivity : AppCompatActivity() {
         binding.listPc.setOnItemClickListener { _, _, pos, _ ->
             val pc = pcs.getOrNull(pos) ?: return@setOnItemClickListener
             bind(pc)
+            // 用户明确点了 WiFi 候选：本次运行尊重选择，不再自动切回 USB
+            userPinned = !pc.isUsb
             startPlayback(pc.url)
         }
 
         binding.btnToggle.setOnClickListener {
             if (AudioService.isRunning) {
                 stopPlayback()
+                userPinned = false
             } else {
                 val pc = pcs.firstOrNull()
                 if (pc != null) {
@@ -83,25 +86,92 @@ class MainActivity : AppCompatActivity() {
         binding.etUrl.setOnEditorActionListener { v, _, _ ->
             val url = v.text.toString().trim()
             if (url.startsWith("ws://")) {
-                getSharedPreferences("settings", Context.MODE_PRIVATE)
-                    .edit().putString("url", url).apply()
-                startPlayback(url)
+                saveManualUrl(url)
+                switching = true
+                restartPlayback(url)
+                handler.postDelayed({ switching = false }, 1200)
             }
             true
         }
 
         refreshList()
 
-        // 自动重连上次的地址
+        // 自动重连上次的地址；若 USB 候选已出现，preferUsbChannel() 会在 ticker 里切过去
         val saved = getSavedUrl()
         if (saved.isNotEmpty() && !AudioService.isRunning) {
-            startPlayback(saved)
+            val usb = pcs.firstOrNull { it.isUsb }
+            val savedCandidate = pcs.firstOrNull { it.url == saved }
+            if (usb != null && savedCandidate != null && !savedCandidate.isUsb) {
+                bind(usb)
+                startPlayback(usb.url)
+            } else {
+                startPlayback(saved)
+            }
+        } else if (saved.isEmpty() && !AudioService.isRunning) {
+            pcs.firstOrNull { it.isUsb }?.let {
+                bind(it)
+                startPlayback(it.url)
+            }
         }
     }
 
     private fun bind(pc: Discovery.FoundPC) {
         getSharedPreferences("settings", Context.MODE_PRIVATE)
-            .edit().putString("url", pc.url).apply()
+            .edit().putString("url", pc.url).putBoolean("url_usb", pc.isUsb).apply()
+    }
+
+    private fun saveManualUrl(url: String) {
+        getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .edit().putString("url", url).putBoolean("url_usb", false).apply()
+    }
+
+    /**
+     * USB 通道优先（由 ticker 每 400ms 调一次，避免发现回调里的竞态）：
+     *  - 保存的地址是 WiFi 候选、同时出现了 USB 候选 → 切到 USB；
+     *  - 保存的是 USB 地址但该候选消失（拔线/关闭共享）→ 退回 WiFi 候选；
+     *  - 手动输入的地址不在候选里 → 保持不动。
+     */
+    private var switching = false
+    private var userPinned = false
+
+    private fun preferUsbChannel() {
+        if (switching || userPinned) return
+        val saved = getSavedUrl()
+        // 从没连过：不动，等用户点（列表里 USB 已排第一）
+        if (saved.isEmpty()) return
+
+        val usb = pcs.firstOrNull { it.isUsb }
+        val savedCandidate = pcs.firstOrNull { it.url == saved }
+        val savedIsUsb = savedCandidate?.isUsb == true
+        val savedWasUsb = getSharedPreferences("settings", Context.MODE_PRIVATE)
+            .getBoolean("url_usb", false)
+
+        // 情况一：当前是这台电脑的 WiFi 候选，同时出现了 USB 候选 → 切到 USB
+        if (usb != null && saved != usb.url && savedCandidate != null && !savedIsUsb) {
+            switching = true
+            bind(usb)
+            restartPlayback(usb.url)
+            switching = false
+            return
+        }
+        // 情况二：之前走的是 USB 候选，现在它消失了（拔线/关闭共享）→ 退回其他候选
+        if (savedWasUsb && savedCandidate == null) {
+            val fallback = pcs.firstOrNull { !it.isUsb } ?: pcs.firstOrNull() ?: return
+            switching = true
+            bind(fallback)
+            restartPlayback(fallback.url)
+            switching = false
+        }
+    }
+
+    private fun restartPlayback(url: String) {
+        // 服务端有 1 秒上报间隔，旧连接延后 600ms 关闭；这样新地址不会因为 isRunning 被忽略。
+        if (AudioService.isRunning && AudioService.serverUrl == url) return
+        val intent = Intent(this, AudioService::class.java).apply {
+            action = AudioService.ACTION_RESTART
+            putExtra("url", url)
+        }
+        ContextCompat.startForegroundService(this, intent)
     }
 
     private fun getSavedUrl(): String {
@@ -175,6 +245,7 @@ class MainActivity : AppCompatActivity() {
     private val ticker = object : Runnable {
         override fun run() {
             if (!isFinishing) {
+                preferUsbChannel()
                 val running = AudioService.isRunning
                 val connected = AudioService.connected
 

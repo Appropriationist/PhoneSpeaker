@@ -8,8 +8,8 @@
 
 | 平台 | 文件 | 大小 |
 |---|---|---|
-| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.6/PhoneSpeaker.exe) | 1.64 MB |
-| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.6/PhoneSpeaker.apk) | 5.25 MB |
+| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.7/PhoneSpeaker.exe) | 1.64 MB |
+| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.7/PhoneSpeaker.apk) | 5.25 MB |
 
 > 两个都要下载。电脑装 exe，手机装 apk。
 
@@ -25,6 +25,7 @@
 | **开机自启** | 电脑端注册表 / 手机端 BOOT_COMPLETED |
 | **双向音量** | 电脑调音量，手机同步 |
 | **实时延迟显示** | 手机回传真实缓冲延迟，电脑主界面实时显示 |
+| **USB 优先** | 插线并开启 USB 网络共享后，自动经 USB 通道传输，不占 WiFi / 宽带上传 |
 | **完全本地** | 音频数据永不离开局域网 |
 | **GPL-3.0 协议** | 自由使用、修改、分发；改了再分发必须同样开源 |
 
@@ -91,6 +92,13 @@
 1. 离路由器近一点（5GHz 比 2.4GHz 稳）
 2. 关闭手机上其他占网速的 App
 3. 用 USB 网络共享（手机 USB 连电脑 → 开启网络共享）
+
+### 想让声音只走 USB、完全不占 WiFi / 宽带上传？
+
+1. 手机用数据线连电脑，在手机通知里打开「USB 网络共享」（部分机型在 设置 → 热点与网络）。
+2. 电脑端 v1.2.7 起：发现列表里 USB 候选排最前；手机若开着 v1.2.7 且当前连的是这台电脑的 WiFi，会自动切到 USB 通道，并把地址记住；拔掉 USB 后自动退回 WiFi 候选。
+3. 电脑主界面「当前链路」显示的是**音频实际走的那条路**：`USB 直连 (192.168.104.10)` 就说明数据在走 USB 网卡；`以太网 (192.168.5.5)` 表示还在走 WiFi 路由。以这一行（或 `/health` 的 `link`）为准，不要只看 USB 网卡是否存在。
+4. 物理上这是 USB 上的 RNDIS 虚拟网卡 + TCP，不是 USB 声卡；Windows 的「以太网 3（Remote NDIS）」会统计这些字节，但它只在数据线内部，不经过路由器，也不消耗 3 Mbps 的上传带宽。
 
 ### 息屏后断了？
 

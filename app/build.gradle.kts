@@ -12,8 +12,8 @@ android {
         applicationId = "com.phonespeaker.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.2.6"
+        versionCode = 10
+        versionName = "1.2.7"
 
         // 只有这些 ABI 有预编译的 libopus.a；-Pabi=x86_64 用于模拟器验证
         val abiOverride = (project.findProperty("abi") as String?)?.split(",")

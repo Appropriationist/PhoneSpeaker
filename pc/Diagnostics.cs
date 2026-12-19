@@ -32,6 +32,7 @@ internal static class Diagnostics
         sb.AppendLine($"- 电脑 IP：{string.Join(", ", ips)}");
         sb.AppendLine($"- 监听端口：{server.Port}");
         sb.AppendLine($"- 手机应访问：{url}");
+        sb.AppendLine($"- 当前实际链路：{(string.IsNullOrEmpty(server.LinkLabel) ? "未连接" : server.LinkLabel)}");
 
         // 服务状态
         sb.AppendLine($"- 服务状态：{(server.IsFlowing ? "运行中，正在抓取音频" : "运行中，但没有音频数据")}");

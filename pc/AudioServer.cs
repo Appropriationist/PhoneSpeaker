@@ -40,7 +40,48 @@ internal sealed class AudioServer : IDisposable
         public long SentBytes;
         public string Remote = "";
         public bool Opus;
+        public string LocalIp = "";
+        /// <summary>按照真实连接的网卡判定的链路（不是"存在 USB 网卡"）。</summary>
+        public NetworkHelper.LinkKind Kind
+        {
+            get
+            {
+                var l = NetworkHelper.FindByLocalIp(LocalIp);
+                if (l != null) return l.Kind;
+                // 兜底：没查到本机端点时看对端是不是落在本机 USB 网段
+                var ip = Remote.StartsWith("[") ? Remote[..(Remote.LastIndexOf(']') + 1)] : Remote[..Remote.LastIndexOf(':')];
+                var usb = NetworkHelper.GetUsbTethering();
+                if (usb != null)
+                {
+                    var a = ip.Split('.');
+                    var b = usb.IPv4.Split('.');
+                    if (a.Length == 4 && b.Length == 4 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) return NetworkHelper.LinkKind.UsbTethering;
+                }
+                return NetworkHelper.LinkKind.Other;
+            }
+        }
     }
+
+    /// <summary>当前真正承载音频的链路（取在线客户端里发送最多的那个）。</summary>
+    public string LinkLabel
+    {
+        get
+        {
+            var c = _clients.Values.Where(x => x.Socket.State == WebSocketState.Open)
+                .OrderByDescending(x => x.SentBytes).FirstOrDefault();
+            if (c == null) return "";
+            var name = c.Kind switch
+            {
+                NetworkHelper.LinkKind.UsbTethering => "USB",
+                NetworkHelper.LinkKind.Ethernet => "以太网",
+                NetworkHelper.LinkKind.Wifi => "WiFi",
+                NetworkHelper.LinkKind.Virtual => "虚拟网卡",
+                _ => "其他"
+            };
+            return $"{name} ({c.LocalIp})";
+        }
+    }
+
 
     public int Port => _port;
     public int ClientCount => _clients.Count;
@@ -243,9 +284,10 @@ internal sealed class AudioServer : IDisposable
                         phoneDrift = _phoneDrift,
                         phoneRing = _phoneRing,
                         phoneDecErr = _phoneDecErr,
+                        link = LinkLabel,
                         clientInfo = _clients.Values
                             .Where(c => c.Socket.State == WebSocketState.Open)
-                            .Select(c => new { remote = c.Remote, codec = c.Opus ? "opus" : "pcm", sent = c.SentBytes })
+                            .Select(c => new { remote = c.Remote, local = c.LocalIp, link = c.Kind.ToString(), codec = c.Opus ? "opus" : "pcm", sent = c.SentBytes })
                             .ToArray()
                     }));
                     type = "application/json; charset=utf-8";
@@ -331,6 +373,7 @@ internal sealed class AudioServer : IDisposable
             Id = Guid.NewGuid(),
             Socket = ws,
             Remote = remote,
+            LocalIp = (stream.Socket.LocalEndPoint as IPEndPoint)?.Address.ToString() ?? "",
             Opus = wantOpus,
             Queue = Channel.CreateBounded<OutMsg>(new BoundedChannelOptions(256)
             {
