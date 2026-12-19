@@ -27,7 +27,17 @@ object Discovery {
         val linkType: String = "",   // 有线 / 无线 / USB 网络共享
         val bestIp: String = ""
     ) {
+        /** 仅用于标识这台/这个通道（不含编码参数），保存候选时用它 */
         val url: String get() = "ws://$host:$port/ws"
+
+        /**
+         * 实际连接用地址：
+         *  - USB 通道带宽充裕 → 显式要 PCM（不经 Opus 有损压缩，48kHz/16bit 立体声）
+         *  - WiFi 通道 → 显式要 Opus（约 1/12 流量）
+         * 旧版电脑端不认识 codec=pcm 时本来就发 PCM；认识 opus 才发 Opus，向后兼容。
+         */
+        val streamUrl: String
+            get() = url + if (isUsb) "?codec=pcm" else "?codec=opus"
 
         /** 列表里显示的文字 */
         val display: String

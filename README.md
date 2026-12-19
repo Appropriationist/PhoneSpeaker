@@ -1,6 +1,6 @@
 # 手机音响 · PhoneSpeaker
 
-把手机变成电脑的音响。**局域网直连，无需云端，延迟 20–30ms。**
+把手机变成电脑的音响。**局域网 / USB 直连，无需云端。实测手机侧待播约 25–45ms（不含 PC 抓取、传输与 DAC 之后），详见下方"延迟与音质"一节。**
 
 > Turn your phone into a PC speaker over your local network. No cloud, no accounts, no telemetry. ~20-30 ms end-to-end latency.
 
@@ -8,8 +8,8 @@
 
 | 平台 | 文件 | 大小 |
 |---|---|---|
-| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.7/PhoneSpeaker.exe) | 1.64 MB |
-| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.7/PhoneSpeaker.apk) | 5.25 MB |
+| **Windows** | [⬇️ PhoneSpeaker.exe](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.8/PhoneSpeaker.exe) | 1.64 MB |
+| **Android** | [⬇️ PhoneSpeaker.apk](https://github.com/Appropriationist/PhoneSpeaker/releases/download/v1.2.8/PhoneSpeaker.apk) | 5.25 MB |
 
 > 两个都要下载。电脑装 exe，手机装 apk。
 
@@ -19,13 +19,13 @@
 
 | | |
 |---|---|
-| **超低延迟** | 实测 20–30ms（Opus 128kbps，老版本自动兼容裸 PCM） |
+| **低延迟** | USB 下实测手机侧待播 25–45ms（v1.2.8 按播放头节流，较此前约 130ms 明显下降）；老版本自动兼容裸 PCM |
 | **零配置** | 电脑自动广播，手机自动发现，点一下就连 |
 | **息屏不断** | 原生 AudioTrack + 前台服务，锁屏照常播放 |
 | **开机自启** | 电脑端注册表 / 手机端 BOOT_COMPLETED |
 | **双向音量** | 电脑调音量，手机同步 |
 | **实时延迟显示** | 手机回传真实缓冲延迟，电脑主界面实时显示 |
-| **USB 优先** | 插线并开启 USB 网络共享后，自动经 USB 通道传输，不占 WiFi / 宽带上传 |
+| **USB 优先** | 插线并开启 USB 网络共享后，自动经 USB 通道传输，不占 WiFi / 宽带上传；USB 下自动走无损 PCM |
 | **完全本地** | 音频数据永不离开局域网 |
 | **GPL-3.0 协议** | 自由使用、修改、分发；改了再分发必须同样开源 |
 
@@ -99,6 +99,16 @@
 2. 电脑端 v1.2.7 起：发现列表里 USB 候选排最前；手机若开着 v1.2.7 且当前连的是这台电脑的 WiFi，会自动切到 USB 通道，并把地址记住；拔掉 USB 后自动退回 WiFi 候选。
 3. 电脑主界面「当前链路」显示的是**音频实际走的那条路**：`USB 直连 (192.168.104.10)` 就说明数据在走 USB 网卡；`以太网 (192.168.5.5)` 表示还在走 WiFi 路由。以这一行（或 `/health` 的 `link`）为准，不要只看 USB 网卡是否存在。
 4. 物理上这是 USB 上的 RNDIS 虚拟网卡 + TCP，不是 USB 声卡；Windows 的「以太网 3（Remote NDIS）」会统计这些字节，但它只在数据线内部，不经过路由器，也不消耗 3 Mbps 的上传带宽。
+
+### 延迟与音质，到底是多少？（v1.2.8 实测）
+
+- **显示口径**：主界面「手机侧待播」= 手机解码抖动环 + AudioTrack/HAL 中尚未播放的数据（用 `AudioTrack.getTimestamp` 校准），**不含** PC 抓取/编码/USB 传输，也不含 DAC 之后的放大与扬声器。
+- **本机实测**（Xperia XQ-AS72 + Windows + USB 网络共享，PCM 48kHz/16bit）：
+  - 手机侧待播：连续播放中 **25–45ms**（常见 25–35ms）；这是 v1.2.8 按播放头节流后的数值。
+  - 旧版 v1.2.7：AudioFlinger 实测 AudioTrack 内积压约 112–126ms，界面却只显示 21ms —— 那是旧公式漏算，v1.2.8 已修正统计与水位。
+  - 手机系统的 `AudioTrack.getLatency()` 在本机报告 128ms，但 AudioTimestamp/AudioFlinger 轨道表显示实际在途 28–35ms；两者矛盾，界面采用时间戳口径，128ms 只保留在 `/health` 的 `phoneBaseMs` 供对照。
+- **音质**：USB 连接默认走裸 PCM（不经 Opus 有损压缩），WiFi 连接走 Opus 128kbps（有损，约 16KB/s）。低音量时用浮点缩放 + TPDF 抖动。**没有做无损测量仪器验证**；源头超过 48kHz/16bit 或声卡混音采样率不是 48k 时，PC 端线性重采样会损失高频。
+- **欠载**：`/health` 的 `phoneHwUnder`（`AudioTrack.getUnderrunCount`）在完全空闲时也会每秒增加约 6–19 次，不能单独当作卡顿证据；`phoneUnder` 是 App 自己统计的"约 100ms 无数据可播"次数。
 
 ### 息屏后断了？
 
@@ -176,8 +186,8 @@ AI 拿到这些真实数据，能给出比猜准得多的答案。
 
 | | PhoneSpeaker | AudioRelay | Wireless_Bark |
 |---|---|---|---|
-| 延迟 | **20–30ms** | ~50ms | 25–40ms (USB) |
-| 压缩 | Opus 128kbps（约 1/12 带宽） | Opus 有损 | 无 |
+| 延迟（手机侧待播） | **25–45ms（USB 实测）** | ~50ms | 25–40ms (USB) |
+| 压缩 | USB 裸 PCM；WiFi Opus 128kbps | Opus 有损 | 无 |
 | 自动发现 | ✅ UDP 广播 | ✅ | ✅ |
 | 免费 | ✅ 完全免费 | 部分功能收费 | ✅ |
 | 开源 | ✅ GPL-3.0 | ❌ | ❌ |

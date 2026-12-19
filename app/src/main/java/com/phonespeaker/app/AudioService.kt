@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
@@ -42,14 +43,21 @@ class AudioService : Service() {
         // 每轮 Thread.sleep(2)，50 轮约 100ms。超过就判定为真的断流。
         const val MAX_WAIT_LOOPS = 50
 
-        // 抖动缓冲水位（毫秒）。
-        // 电脑声卡时钟和手机 DAC 时钟差约 0.02~0.05%，数据会慢慢灌满缓冲。
-        // 超过 HIGH_WATER 时逐帧丢弃（4 字节 = 20.8µs，听不出）抵消漂移，
-        // 避免缓冲满了之后 PcmRing 一次丢一大段造成可闻的「卡」。
-        const val TARGET_RING_MS = 20
-        const val HIGH_WATER_MS = 35
-        // 缓冲容量放宽到 100ms，给网络抖动留余量
-        const val RING_CAPACITY_MS = 100
+        // ── v1.2.8 低延迟播放水位（毫秒）──
+        // 以前只要有 >=5ms 数据就往 AudioTrack 写，160ms 的 AudioTrack 缓冲很快被灌满，
+        // 实测系统里积压 112~126ms，界面上却显示 21ms。现在按播放头节流：
+        //   · 只维持约 TARGET_TRACK_MS 的数据在 AudioTrack 队列里
+        //   · 小环（网络抖动缓冲）超过 RING_HIGH_WATER_MS 就逐帧丢最旧的一帧抵消时钟漂移
+        // 队列在 [TARGET- WRITE_CHUNK, TARGET] 之间锯齿波动（写入 4ms 一块）
+        const val TARGET_TRACK_MS = 14
+        const val WRITE_CHUNK_MS = 4
+        const val MAX_TRACK_MS = 24
+        const val PRELOAD_MS = 10
+        const val MAX_WRITE_MS = WRITE_CHUNK_MS
+        const val HIGH_WATER_MS = 25
+        const val RING_CAPACITY_MS = 80
+        // 实测（dumpsys media.audio_flinger）：AudioOut_D fast 通路 mixPeriod=4ms、latency=21ms
+        const val BASE_LATENCY_FALLBACK_MS = 21
 
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
@@ -75,6 +83,15 @@ class AudioService : Service() {
             private set
         @Volatile var volumeScale = 1.0f
             private set
+        // ── 供上报的真实水位（毫秒）──
+        @Volatile var queuedMs = 0        // AudioTrack 里已写入、还没播的帧
+            private set
+        @Volatile var baseMs = 0          // AudioTrack.getLatency() 报告的管线基础延迟
+            private set
+        @Volatile var hwUnderruns = 0L   // AudioTrack.getUnderrunCount() 硬件侧欠载次数
+            private set
+        @Volatile var sysLatencyMs = 0    // 每秒实时反射调用 AudioTrack.getLatency()，用于核对它是否滞后
+            private set
     }
 
     private var audioTrack: AudioTrack? = null
@@ -89,12 +106,17 @@ class AudioService : Service() {
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var playThread: Thread? = null
     private var netThread: Thread? = null
+    // 每次播放会话的唯一代号。旧会话的线程 / 网络回调 / 播放线程醒来后
+    // 一旦发现代号变了就立刻退出 —— 防止"停止后又被旧线程拉起来"
+    // （v1.2.8 初版切换 PCM 时出现过两个 AudioTrack 同时写、两个连接并存）。
+    @Volatile private var sessionGen = 0L
     // 跨 WebSocket 帧的残留字节，保证 4 字节帧对齐
     @Volatile private var pendingTail: ByteArray = ByteArray(0)
 
     // Opus 解码器（hello 里协商到 opus 才创建）
     @Volatile private var opusHandle = 0L
     private val opusOut = ByteArray(BYTES_PER_MS * 120)
+    private var ditherState = 0x1234567
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -122,8 +144,15 @@ class AudioService : Service() {
             else -> {
                 val url = intent?.getStringExtra("url") ?: ""
                 if (url.isNotEmpty()) {
-                    serverUrl = url
-                    startPlayback(url)
+                    if (isRunning && url != serverUrl) {
+                        Log.i(TAG, "restart with new url -> $url")
+                        stopPlayback()
+                        serverUrl = url
+                        startPlayback(url)
+                    } else if (!isRunning) {
+                        serverUrl = url
+                        startPlayback(url)
+                    }
                 }
             }
         }
@@ -133,24 +162,26 @@ class AudioService : Service() {
     private fun startPlayback(url: String) {
         if (isRunning) return
         isRunning = true
+        val gen = ++sessionGen
+        Log.i(TAG, "startPlayback gen=$gen url=$url")
 
         startForeground(NOTIF_ID, buildNotification("正在连接…"))
 
         acquireWakeLock()
 
         // 播放线程：AudioTrack 独立消费
-        playThread = Thread({ playLoop() }, "AudioPlay").apply {
+        playThread = Thread({ playLoop(gen) }, "AudioPlay").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
 
         // 网络线程：WebSocket 收数据
-        netThread = Thread({ connectLoop(url) }, "Net").apply {
+        netThread = Thread({ connectLoop(url, gen) }, "Net").apply {
             start()
         }
 
         // 延迟回传线程：每秒上报手机端缓冲延迟
-        reportThread = Thread({ reportLoop() }, "Report").apply {
+        reportThread = Thread({ reportLoop(gen) }, "Report").apply {
             start()
         }
 
@@ -161,18 +192,26 @@ class AudioService : Service() {
      * 每秒把手机端当前缓冲延迟(ms)通过 WebSocket 文本帧回传给电脑端。
      * 电脑端收到后实时显示，这才是真正的端到端延迟。
      */
-    private fun reportLoop() {
-        while (isRunning) {
+    private fun reportLoop(gen: Long) {
+        while (isRunning && gen == sessionGen) {
             try {
                 Thread.sleep(1000)
+                if (!isRunning || gen != sessionGen) break
                 val ws = webSocket
                 if (ws != null && connected) {
-                    val ms = latencyMs
-                    // 同时上报手机自己的网络类型，让电脑端显示真实链路
+                    // 手机侧待播 = 解码/抖动环里没取走的 + AudioTrack 及 HAL 在途（AudioTimestamp 校准）。
+                    // 以前只算了环里残留 + 固定 21ms，漏掉 AudioTrack 里积压的 100 多毫秒。
+                    val ringMs = ring.available / BYTES_PER_MS
+                    val q = queuedMs
+                    val base = baseMs         // 平台 getLatency() 返回值，仅供参考（本机实测虚高）
+                    val ms = ringMs + q
+                    latencyMs = ms
+                    val curSys = baseMs
                     val net = networkType()
                     val json = "{\"type\":\"latency\",\"value\":$ms,\"net\":\"$net\"," +
+                            "\"q\":$q,\"base\":$base,\"ring\":$ringMs,\"sysLat\":$curSys," +
+                            "\"hwUnder\":$hwUnderruns," +
                             "\"under\":$underruns,\"drift\":$driftDrops," +
-                            "\"ring\":${ring.available / BYTES_PER_MS}," +
                             "\"decErr\":$decodeErrors,\"codec\":\"$codec\"}"
                     ws.send(json)
                 }
@@ -222,18 +261,18 @@ class AudioService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun playLoop() {
-        // 关键1：音频写入线程必须是 URGENT_AUDIO 优先级，
-        // 否则会被系统调度抢占，导致 AudioTrack 的 FIFO 被抽空 → 爆音/电音。
+    private fun playLoop(gen: Long) {
+        // 关键1：音频写入线程必须是 URGENT_AUDIO 优先级，否则会被系统调度抢占。
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+        if (gen != sessionGen || !isRunning) return
 
         val minBuf = AudioTrack.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
         )
-        // AudioTrack 缓冲区只用来吸收短时抖动，不该当成主缓冲。
-        // 之前设成 80ms，实测端到端延迟直接飙到 87ms —— 这个值就是延迟的主要来源。
-        // 30ms 足够吸收网络抖动，又能把延迟压下来。
-        val bufSize = maxOf(minBuf * 2, BYTES_PER_MS * 30)
+        // 缓冲容量大 ≠ 延迟高；延迟取决于队列里实际堆了多少没播的帧。
+        // 给足容量防止写入溢出，但下面的写入循环按播放头节流，
+        // 只让 AudioTrack 队列里保留约 TARGET_TRACK_MS 的未播数据。
+        val bufSize = maxOf(minBuf, BYTES_PER_MS * 40)
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -256,111 +295,178 @@ class AudioService : Service() {
 
         audioTrack = track
 
-        // 起播前预缓冲。20ms 足够让播放循环跑起来，
-        // 之前 40ms 纯粹是白加延迟。
-        val preloadMs = 20
-        val preloadBytes = BYTES_PER_MS * preloadMs
+        // 管线基础延迟：由 AudioTrack 自己报告（getLatency 是系统隐藏接口，用反射取）
+        val reported = try {
+            val m = AudioTrack::class.java.getMethod("getLatency")
+            (m.invoke(track) as Int).coerceAtLeast(0)
+        } catch (_: Throwable) { 0 }
+        baseMs = if (reported > 0) reported else BASE_LATENCY_FALLBACK_MS
+        Log.i(TAG, "AudioTrack created buf=${bufSize}B latency=${baseMs}ms minBuf=${minBuf}B")
+
+        // 起播预缓冲：等解码后的 PCM 在抖动环里攒到 PRELOAD_MS 再开播
+        val preloadBytes = BYTES_PER_MS * PRELOAD_MS
         val preloadDeadline = System.currentTimeMillis() + 3000
         while (playing.get() && ring.available < preloadBytes) {
-            if (System.currentTimeMillis() > preloadDeadline) break
+            if (gen != sessionGen || System.currentTimeMillis() > preloadDeadline) break
             Thread.sleep(2)
+        }
+        if (gen != sessionGen || !isRunning) {
+            try { track.release() } catch (_: Exception) {}
+            audioTrack = null
+            return
         }
 
         track.play()
         playing.set(true)
 
-        val chunk = ByteArray(BYTES_PER_MS * 20)   // 单次最多写 20ms
+        val chunk = ByteArray(BYTES_PER_MS * MAX_WRITE_MS)
         val silence = ByteArray(chunk.size)
-        var emptyWriteCount = 0
+        var emptyCount = 0
         var starving = false
 
-        // 每次至少攒够 5ms 再写，而不是一帧一帧挤。
-        // PC 端 10ms 一块，5ms 的门槛能保证：
-        //   - 不会因为死等 20ms 造成「有声/无声」交替（这是之前卡顿的原因）
-        //   - 也不会把缓冲区读空到 0，留出应对网络抖动的余量
-        val minChunk = BYTES_PER_MS * 5
-
-        // 系统音频管线的固定延迟（ms）。
-        // 由 dumpsys media.audio_flinger 实测：FastMixer mixPeriod=4ms、latency=21ms。
-        // 这是从「写入 AudioTrack」到「喇叭出声」不可避免的开销。
-        val SYSTEM_LATENCY_MS = 21
-
         val highWaterBytes = BYTES_PER_MS * HIGH_WATER_MS
+        val targetFrames = SAMPLE_RATE.toLong() * TARGET_TRACK_MS / 1000
+        val maxFrames = SAMPLE_RATE.toLong() * MAX_TRACK_MS / 1000
+        val chunkFrames = SAMPLE_RATE.toLong() * WRITE_CHUNK_MS / 1000
+        val lowWaterFrames = targetFrames - chunkFrames
+
+        // 两个计数都是「自 play() 起的累计帧数」，相减 = 已写入但还没播的帧
+        var writtenFrames = 0L
+        var head = 0L
+        var underrunLogged = hwUnderruns
+        // 用 AudioTimestamp 的 frameTime 校准的「真实待播毫秒数」：
+        //   head - framePosition = 系统已写进 HAL、还没出声的帧（AudioFlinger 公开的剩余量）
+        //   now - nanoTime      = 那一帧还要多久才播到扬声器（AudioFlinger 的管线延迟）
+        // 两者相加才是「这一帧从进入 AudioTrack 到出声前要等多久」。
+        // 平台 getLatency() 报 128ms 与 AudioFlinger 轨道表 28~35ms 互相矛盾，实测以时间戳为准。
+        var tsEstMs = 0
+        var tsValidUntil = 0L
+        var lastTsRead = 0L
 
         try {
-            while (playing.get()) {
+            while (playing.get() && gen == sessionGen && isRunning) {
+                // ── 1. 时钟漂移抵消：抖动环超水位就逐帧丢最旧的一帧 ──
+                //    （PC 声卡通常比手机 DAC 快 0.03~0.06%，数据会慢慢堆积）
                 var avail = ring.available
-
-                // 缓冲水位控制：缓冲超过高水位说明电脑时钟比手机快，
-                // 每次只丢 1 帧（4 字节 = 20.8µs，听不出），逐步把水位拉回 20ms。
-                // 绝不能等缓冲满了让 PcmRing 一次丢一大段 —— 那是可闻的「卡」。
                 if (avail > highWaterBytes) {
                     ring.dropOldest(BYTES_PER_FRAME)
                     driftDrops++
                     avail = ring.available
                 }
 
-                if (avail >= minChunk) {
-                    val want = minOf(avail, chunk.size)
-                    val n = ring.read(chunk, 0, want)
+                // ── 2. 读播放头，算 AudioTrack 里还压着多少帧 ──
+                head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                // 播放头是 32 位计数，约 24.8 小时回绕一次；差值按 2^32 取模避免回绕后卡死
+                val queued = (writtenFrames - head) and 0xFFFFFFFFL
+                var wroteThisRound = false
+
+                // ── 3. 滞回写入：队列降到低水位（TARGET-4ms）才补一块，一次最多写 WRITE_CHUNK_MS ──
+                //    这样队列在约 10~14ms 之间锯齿波动，而不是一直顶满 160ms 缓冲。
+                if (queued <= lowWaterFrames && avail >= BYTES_PER_FRAME) {
+                    val want = minOf(chunkFrames, (avail / BYTES_PER_FRAME).toLong()).toInt()
+                    val n = ring.read(chunk, 0, want * BYTES_PER_FRAME)
                     val aligned = (n / BYTES_PER_FRAME) * BYTES_PER_FRAME
                     if (aligned > 0) {
-                        if (volumeScale != 1.0f) applyVolume(chunk, aligned)
-                        track.write(chunk, 0, aligned)
-                        emptyWriteCount = 0
-                        starving = false
+                        val g = volumeScale
+                        if (g != 1.0f) applyVolume(chunk, aligned, g)
+                        val got = track.write(chunk, 0, aligned)
+                        if (got > 0) {
+                            writtenFrames += got / BYTES_PER_FRAME
+                            emptyCount = 0
+                            starving = false
+                            wroteThisRound = true
+                        }
+                    }
+                }
 
-                        // 延迟 = ring 里还没被取走的积压 + 系统音频管线的固定延迟。
-                        //
-                        // 为什么不用 AudioTimestamp 相减：实测 framePosition 的计数起点
-                        // 和我们的 framesWritten 对不上（差值约 2.6 秒），相减得到的
-                        // 「未播帧数」毫无意义，会被 coerce 成 0 或离谱的大数。
-                        //
-                        // SYSTEM_LATENCY_MS 来自 dumpsys media.audio_flinger 实测：
-                        // FastMixer 的 mixPeriod=4ms、latency=21ms，加上 HAL 缓冲，
-                        // 这条 fast path 的固定开销就是 21ms 左右。
-                        latencyMs = ring.available / BYTES_PER_MS + SYSTEM_LATENCY_MS
+                // ── 4. 实时刷新显示用的水位 ──
+                head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val q = ((writtenFrames - head) and 0xFFFFFFFFL)
+                val nowNs = System.nanoTime()
+                if (nowNs - lastTsRead > 200_000_000L) {
+                    lastTsRead = nowNs
+                    try {
+                        val ts = AudioTimestamp()
+                        if (track.getTimestamp(ts)) {
+                            // 系统给了帧计数和纳秒时刻：前者看队列里还剩多少帧没提交给 DAC，
+                            // 后者看已提交的那一帧还有多久才被 DAC 播出来
+                            val lagFrames = ((head - ts.framePosition).toLong()) and 0xFFFFFFFFL
+                            val lagMs = (lagFrames / 48.0)
+                            val aheadMs = (ts.nanoTime - nowNs) / 1_000_000.0
+                            val est = lagMs + aheadMs.coerceIn(0.0, 200.0)
+                            tsEstMs = est.toInt().coerceIn(0, 250)
+                            tsValidUntil = nowNs + 500_000_000L
+                        }
+                    } catch (_: Throwable) {}
+                }
+                queuedMs = if (nowNs < tsValidUntil) tsEstMs else (q / 48L).toInt().coerceIn(0, 500)
+
+                // ── 5. 断流判定：队列已见底且抖动环也没数据 ──
+                if (q <= 48 && ring.available < BYTES_PER_MS) {
+                    emptyCount++
+                } else {
+                    emptyCount = 0
+                }
+                // 约 100ms 没东西可播（emptyCount 每轮隔 1ms）= 真欠载，记一次并补静音防爆音
+                if (emptyCount > 100 && q == 0L) {
+                    if (ring.available < BYTES_PER_MS) {
+                        if (!starving) { starving = true; underruns++ }
+                        track.write(silence, 0, silence.size)
+                        writtenFrames += silence.size / BYTES_PER_FRAME
+                        emptyCount = 0
                         continue
                     }
                 }
 
-                // 数据不足 5ms：短暂让出 CPU 等下一块到达。
-                // 关键是不能立刻写静音 —— 那会把音频切成「有声 + 无声」交替。
-                if (emptyWriteCount < MAX_WAIT_LOOPS) {
-                    emptyWriteCount++
-                    Thread.sleep(1)
-                    continue
-                }
+                // ── 6. 硬件欠载计数 ──
+                try {
+                    val hu = track.underrunCount.toLong()
+                    if (hu > underrunLogged) { hwUnderruns = hu; underrunLogged = hu }
+                } catch (_: Exception) {}
 
-                // 连续约 50ms 没有任何可用数据：判定为断流。
-                // 写静音维持 AudioTrack FIFO，避免 underrun 爆音。
-                if (!starving) { starving = true; underruns++ }
-                track.write(silence, 0, silence.size)
-                emptyWriteCount++
+                // 本轮写了数据就立刻再看还能不能写；没写就睡 1ms 等下一批 / 播放头前进
+                if (!wroteThisRound) Thread.sleep(1)
             }
         } catch (e: Exception) {
             Log.e(TAG, "playLoop error", e)
         } finally {
+            try { queuedMs = 0 } catch (_: Exception) {}
             try { track.stop() } catch (_: Exception) {}
             try { track.release() } catch (_: Exception) {}
-            audioTrack = null
-            playing.set(false)
+            if (gen == sessionGen) {
+                audioTrack = null
+                playing.set(false)
+            }
         }
     }
 
-    private fun applyVolume(data: ByteArray, len: Int) {
-        val s = volumeScale
+    /**
+     * 浮点音量缩放 + TPDF 抖动，避免低音量时的整数截断失真。
+     * 以前 (short)(样本 × 0.04) 直接截断，量化台阶被放大 25 倍。
+     */
+    private fun applyVolume(data: ByteArray, len: Int, s: Float) {
         var i = 0
+        var rnd = ditherState
         while (i + 1 < len) {
-            val v = ((data[i].toInt() and 0xFF) or (data[i + 1].toInt() shl 8)).toShort()
-            val scaled = (v * s).toInt().coerceIn(-32768, 32767).toShort()
-            data[i] = (scaled.toInt() and 0xFF).toByte()
-            data[i + 1] = ((scaled.toInt() shr 8) and 0xFF).toByte()
+            val v = ((data[i].toInt() and 0xFF) or (data[i + 1].toInt() shl 8)).toShort().toInt()
+            rnd = rnd * 1664525 + 1013904223
+            val d1 = ((rnd ushr 16) and 0x7FFF) / 32768f
+            rnd = rnd * 1664525 + 1013904223
+            val d2 = ((rnd ushr 16) and 0x7FFF) / 32768f
+            val out = kotlin.math.round(v * s + (d1 - d2)).toInt().coerceIn(-32768, 32767).toShort()
+            data[i] = (out.toInt() and 0xFF).toByte()
+            data[i + 1] = ((out.toInt() shr 8) and 0xFF).toByte()
             i += 2
         }
+        ditherState = rnd
     }
 
-    private fun connectLoop(url: String) {
+    private fun connectLoop(url: String, gen: Long) {
+        // 每次连接使用独立的代号的回调终结：
+        // 旧会话的连接断开/回调不再影响新会话的状态（connected/计数器）。
+        var activeWs: WebSocket? = null
+        var activeClient: OkHttpClient? = null
+        fun live() = isRunning && gen == sessionGen
         // 协商 Opus：旧版 PC 不认识 codec 参数，仍会按 PCM 发（hello 里会写明），
         // 这里只有收到 hello codec=opus 才会真的启用解码器。
         val target = if (url.contains("codec=")) url
@@ -371,24 +477,31 @@ class AudioService : Service() {
             .retryOnConnectionFailure(true)
             .build()
 
-        while (isRunning) {
+        while (live()) {
             try {
                 UpdateNotification("正在连接 $target")
                 val req = Request.Builder().url(target).build()
-
-                // 关键：用 latch 等待 onOpen 回来，避免重入建多个连接
+                var myWs: WebSocket? = null
                 val connectedLatch = java.util.concurrent.CountDownLatch(1)
 
                 client.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(ws: WebSocket, response: Response) {
+                        if (!live() || sessionGen != gen) {
+                            // 会话已被停止或切换：立刻关掉这条连接，绝不让它再写任何数据
+                            try { ws.close(1000, "stale") } catch (_: Exception) {}
+                            connectedLatch.countDown()
+                            return
+                        }
                         connected = true
                         webSocket = ws
+                        activeWs = ws
                         UpdateNotification("已连接 · 正在播放")
                         Log.i(TAG, "ws connected")
                         connectedLatch.countDown()
                     }
 
                     override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                        if (!live() || sessionGen != gen) return
                         val data = bytes.toByteArray()
                         if (data.isEmpty()) return
 
@@ -430,6 +543,7 @@ class AudioService : Service() {
                     }
 
                     override fun onMessage(ws: WebSocket, text: String) {
+                        if (!live() || sessionGen != gen) return
                         Log.i(TAG, "ws text: $text")
                         if (text.contains("\"hello\"")) {
                             if (text.contains("\"codec\":\"opus\"")) {
@@ -457,6 +571,7 @@ class AudioService : Service() {
                     }
 
                     override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                        if (gen != sessionGen) { connectedLatch.countDown(); return }
                         connected = false
                         disconnects++
                         Log.w(TAG, "ws failure: ${t.message}")
@@ -465,6 +580,7 @@ class AudioService : Service() {
                     }
 
                     override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                        if (gen != sessionGen) return
                         connected = false
                         Log.i(TAG, "ws closed: $code")
                     }
@@ -474,23 +590,36 @@ class AudioService : Service() {
                 if (!connectedLatch.await(10, TimeUnit.SECONDS)) {
                     Log.w(TAG, "连接超时")
                 }
+                if (!live() || sessionGen != gen) {
+                    try { activeWs?.close(1000, "stale") } catch (_: Exception) {}
+                    try { client.dispatcher.executorService.shutdown() } catch (_: Exception) {}
+                    return
+                }
 
                 // 阻塞直到连接断开
-                while (isRunning && connected) Thread.sleep(500)
+                while (live() && connected) Thread.sleep(100)
 
-                if (isRunning) Thread.sleep(800)   // 重连间隔
+                // 会话结束：主动关闭这条连接的 socket，确保服务端尽快看到断开
+                try { activeWs?.close(1000, "bye") } catch (_: Exception) {}
+                activeWs = null
+
+                if (!live()) return
+                Thread.sleep(800)   // 重连间隔
 
             } catch (e: Exception) {
+                if (gen != sessionGen) return
                 Log.e(TAG, "connectLoop error", e)
                 connected = false
-                if (isRunning) Thread.sleep(1000)
+                if (live()) Thread.sleep(1000)
             }
         }
     }
 
     private fun stopPlayback() {
+        sessionGen++             // 作废所有旧回调 / 旧线程
         isRunning = false
         playing.set(false)
+        try { webSocket?.cancel() } catch (_: Exception) {}
         try { webSocket?.close(1000, "stop") } catch (_: Exception) {}
         webSocket = null
         connected = false

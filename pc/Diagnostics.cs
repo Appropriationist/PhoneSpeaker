@@ -43,7 +43,9 @@ internal static class Diagnostics
         int clients = server.ClientCount;
         sb.AppendLine($"- 手机连接数：{clients} 台{(clients == 0 ? "（关键：现在是 0，说明手机没连上）" : "")}");
         if (server.PhoneLatencyMs > 0)
-            sb.AppendLine($"- 手机端延迟：{server.PhoneLatencyMs} ms");
+            sb.AppendLine($"- 手机侧待播：{server.PhoneLatencyMs} ms（解码环 {server.PhoneRingMs} + AudioTrack/管线在途 {server.PhoneQueueMs}，AudioTimestamp 校准）");
+        if (server.PhoneHwUnder > 0)
+            sb.AppendLine($"- 手机硬件欠载计数：{server.PhoneHwUnder}（空闲时也会增长，仅供参考）");
 
         // 缓冲区健康度
         var rs = server.RingStats();

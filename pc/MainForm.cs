@@ -131,7 +131,7 @@ internal sealed class MainForm : Form
         AddRow(pnl, "手机连接", _lblClients, ref y, dim);
         AddRow(pnl, "当前链路", _lblLink, ref y, dim);
         AddRow(pnl, "传输速率", _lblRate, ref y, dim);
-        AddRow(pnl, "端到端延迟", _lblBuf, ref y, dim);
+        AddRow(pnl, "手机侧待播", _lblBuf, ref y, dim);
 
         _meter.Location = new Point(16, 146);
         _meter.Size = new Size(440, 32);
@@ -327,13 +327,16 @@ internal sealed class MainForm : Form
             : "idle";
         _kbps = _sentKbps;
 
-        // 优先显示手机回传的真实端到端延迟
+        // 手机回传的「手机侧待播」= 解码抖动环 + AudioTrack 队列 + 系统管线基础延迟。
+        // 不含 PC 抓取/编码/传输（那部分另外约 15~20ms），标签不写成「端到端」以免夸大。
         var phoneLat = _server.PhoneLatencyMs;
         if (phoneLat > 0 && (DateTime.UtcNow - _server.LastLatencyUpdate).TotalSeconds < 3)
         {
-            _lblBuf.Text = $"{phoneLat} ms";
-            _lblBuf.ForeColor = phoneLat < 40 ? Color.FromArgb(56, 224, 168)
-                             : phoneLat < 80 ? Color.FromArgb(255, 182, 72)
+            // 手机侧待播 = 解码抖动环 + AudioTrack/HAL 在途（AudioTimestamp 校准）。
+            // 不含 PC 抓取、USB 传输和 DAC 之后的时间。
+            _lblBuf.Text = $"{phoneLat} ms (环{_server.PhoneRingMs}+轨{_server.PhoneQueueMs})";
+            _lblBuf.ForeColor = phoneLat < 60 ? Color.FromArgb(56, 224, 168)
+                             : phoneLat < 110 ? Color.FromArgb(255, 182, 72)
                              : Color.FromArgb(255, 110, 110);
         }
         else

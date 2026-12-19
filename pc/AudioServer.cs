@@ -86,7 +86,10 @@ internal sealed class AudioServer : IDisposable
     public int Port => _port;
     public int ClientCount => _clients.Count;
     public long TotalSent;
-    public bool IsFlowing => !_muted && Interlocked.Read(ref _packetsRecent) > 10;
+    private long _lastPacketTickMs;
+    // 最近 1 秒内确实发出过音频帧才算"正在传输"。旧写法只看累计包数>10，
+    // 一旦播过就永远为 true，没声音时也显示在传。
+    public bool IsFlowing => !_muted && Environment.TickCount64 - Volatile.Read(ref _lastPacketTickMs) < 1000;
 
     // 手机端回传的播放缓冲延迟（毫秒），这才是真正的端到端延迟
     private volatile int _phoneLatencyMs;
@@ -121,6 +124,13 @@ internal sealed class AudioServer : IDisposable
 
     // 手机端回传的播放侧统计
     private volatile int _phoneUnder, _phoneDrift, _phoneRing, _phoneDecErr;
+    private volatile int _phoneQueueMs, _phoneBaseMs, _phoneHwUnder;
+    private volatile int _phoneSysLat;
+    public int PhoneQueueMs => _phoneQueueMs;
+    public int PhoneBaseMs => _phoneBaseMs;
+    public int PhoneSysLat => _phoneSysLat;
+    public int PhoneRingMs => _phoneRing;
+    public int PhoneHwUnder => _phoneHwUnder;
     private volatile string _phoneCodec = "pcm";
 
     public AudioServer(int port, AudioPipeline audio, string label)
@@ -284,6 +294,10 @@ internal sealed class AudioServer : IDisposable
                         phoneDrift = _phoneDrift,
                         phoneRing = _phoneRing,
                         phoneDecErr = _phoneDecErr,
+                        phoneQueueMs = _phoneQueueMs,
+                        phoneBaseMs = _phoneBaseMs,
+                        phoneHwUnder = _phoneHwUnder,
+                        phoneSysLat = _phoneSysLat,
                         link = LinkLabel,
                         clientInfo = _clients.Values
                             .Where(c => c.Socket.State == WebSocketState.Open)
@@ -427,6 +441,10 @@ internal sealed class AudioServer : IDisposable
                         if (root.TryGetProperty("under", out var u) && u.TryGetInt32(out var uv)) _phoneUnder = uv;
                         if (root.TryGetProperty("drift", out var d) && d.TryGetInt32(out var dv)) _phoneDrift = dv;
                         if (root.TryGetProperty("ring", out var rg) && rg.TryGetInt32(out var rv)) _phoneRing = rv;
+                        if (root.TryGetProperty("q", out var qq) && qq.TryGetInt32(out var qv)) _phoneQueueMs = qv;
+                        if (root.TryGetProperty("base", out var bb) && bb.TryGetInt32(out var bv)) _phoneBaseMs = bv;
+                        if (root.TryGetProperty("hwUnder", out var hh) && hh.TryGetInt32(out var hv)) _phoneHwUnder = hv;
+                        if (root.TryGetProperty("sysLat", out var sl) && sl.TryGetInt32(out var sv)) _phoneSysLat = sv;
                         if (root.TryGetProperty("decErr", out var de) && de.TryGetInt32(out var ev)) _phoneDecErr = ev;
                         if (root.TryGetProperty("codec", out var cd) && cd.ValueKind == JsonValueKind.String)
                             _phoneCodec = cd.GetString() ?? "pcm";
@@ -471,6 +489,7 @@ internal sealed class AudioServer : IDisposable
                 if (_clients.IsEmpty || _muted)
                 {
                     wasEmpty = true;
+                    nextTick = 0;          // 恢复发送时重新对齐节拍，不带着旧的相位
                     _audio.Ring.Clear();
                     Thread.Sleep(20);
                     continue;
@@ -490,7 +509,9 @@ internal sealed class AudioServer : IDisposable
                 // 绝对时间调度：睡过头也没关系，下一轮 now > nextTick 会立刻补发，
                 // 长期平均仍是 10ms/帧。这里绝不忙等 —— 实测 SpinWait 补亚毫秒
                 // 余量会把 CPU 从 7% 拉到 15%，不值得。
-                if (waitMs >= 1) Thread.Sleep((int)waitMs);
+                // 1ms 粒度更好：Sleep(0) ~0.5ms、Sleep(1) ~1.2ms，整毫秒舍入会造成 ±1ms 抖动
+                if (waitMs >= 1.5) Thread.Sleep((int)waitMs);
+                else if (waitMs >= 0.6) Thread.Sleep(1);
                 nextTick += FrameMs;
 
                 int avail = _audio.Ring.Available;
@@ -532,6 +553,7 @@ internal sealed class AudioServer : IDisposable
                 }
                 Interlocked.Increment(ref PacketsSent);
                 Interlocked.Add(ref _packetsRecent, 1);
+                Volatile.Write(ref _lastPacketTickMs, Environment.TickCount64);
 
                 // 一帧 10ms = 一个 Opus 包，所有 Opus 客户端共用。
                 var packets = new List<byte[]>();

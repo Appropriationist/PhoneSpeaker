@@ -134,11 +134,11 @@ class GuideActivity : AppCompatActivity() {
         val pc = foundPc ?: Discovery.current().firstOrNull()
         if (pc != null) {
             getSharedPreferences("settings", Context.MODE_PRIVATE)
-                .edit().putString("url", pc.url).apply()
+                .edit().putString("url", pc.streamUrl).putString("channel", pc.url).putBoolean("url_usb", pc.isUsb).apply()
 
             val intent = Intent(this, AudioService::class.java).apply {
                 action = AudioService.ACTION_START
-                putExtra("url", pc.url)
+                putExtra("url", pc.streamUrl)
             }
             ContextCompat.startForegroundService(this, intent)
             Toast.makeText(this, "已开始播放", Toast.LENGTH_SHORT).show()
